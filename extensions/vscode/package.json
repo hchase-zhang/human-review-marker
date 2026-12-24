@@ -1,0 +1,156 @@
+{
+  "name": "human-review-marker",
+  "displayName": "Human Review Marker",
+  "description": "Human review for AI-generated code — mark the lines you've actually read, and keep review progress honest when code changes.",
+  "version": "0.1.0",
+  "publisher": "hchase-zhang",
+  "license": "MIT",
+  "icon": "icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hchase-zhang/human-review-marker.git"
+  },
+  "homepage": "https://github.com/hchase-zhang/human-review-marker#readme",
+  "bugs": {
+    "url": "https://github.com/hchase-zhang/human-review-marker/issues"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "ai-generated code",
+    "vibe coding",
+    "code review",
+    "human review",
+    "human code review",
+    "reviewed",
+    "mark as reviewed",
+    "review marker",
+    "code reading",
+    "highlight"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "main": "./dist/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": true
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "reviewMarker.markReviewed",
+        "title": "Mark as Reviewed",
+        "category": "Human Review Marker"
+      },
+      {
+        "command": "reviewMarker.markQuestion",
+        "title": "Mark as Question",
+        "category": "Human Review Marker"
+      },
+      {
+        "command": "reviewMarker.clearSelectionMarks",
+        "title": "Clear Marks in Selection",
+        "category": "Human Review Marker"
+      },
+      {
+        "command": "reviewMarker.clearFileMarks",
+        "title": "Clear All Marks in File",
+        "category": "Human Review Marker"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "reviewMarker.markReviewed",
+          "when": "editorHasSelection && resourceScheme == file",
+          "group": "reviewMarker@1"
+        },
+        {
+          "command": "reviewMarker.markQuestion",
+          "when": "editorHasSelection && resourceScheme == file",
+          "group": "reviewMarker@2"
+        },
+        {
+          "command": "reviewMarker.clearSelectionMarks",
+          "when": "editorHasSelection && resourceScheme == file",
+          "group": "reviewMarker@3"
+        },
+        {
+          "command": "reviewMarker.clearFileMarks",
+          "when": "resourceScheme == file",
+          "group": "reviewMarker@4"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "reviewMarker.markReviewed",
+        "key": "ctrl+alt+r",
+        "mac": "cmd+alt+r",
+        "when": "editorTextFocus && editorHasSelection && resourceScheme == file"
+      },
+      {
+        "command": "reviewMarker.markQuestion",
+        "key": "ctrl+alt+q",
+        "mac": "cmd+alt+q",
+        "when": "editorTextFocus && editorHasSelection && resourceScheme == file"
+      },
+      {
+        "command": "reviewMarker.clearSelectionMarks",
+        "key": "ctrl+alt+u",
+        "mac": "cmd+alt+u",
+        "when": "editorTextFocus && editorHasSelection && resourceScheme == file"
+      }
+    ],
+    "configuration": {
+      "title": "Human Review Marker",
+      "properties": {
+        "reviewMarker.reviewedColor": {
+          "type": "string",
+          "default": "rgba(46, 160, 67, 0.18)",
+          "description": "Background color for lines marked as reviewed. Accepts CSS color values."
+        },
+        "reviewMarker.questionColor": {
+          "type": "string",
+          "default": "rgba(210, 153, 34, 0.22)",
+          "description": "Background color for lines marked as question. Accepts CSS color values."
+        },
+        "reviewMarker.showLineHighlights": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the full-line background highlight for marks."
+        },
+        "reviewMarker.showGutterIcons": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show check and question icons in the editor gutter for marks."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "tsc --noEmit && node esbuild.js --production",
+    "compile": "tsc --noEmit && node esbuild.js",
+    "typecheck": "tsc --noEmit",
+    "watch": "node esbuild.js --watch",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:integration": "node test/integration/run.mjs",
+    "package": "vsce package",
+    "vscode:prepublish": "npm run build"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "1.85.0",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.7.0",
+    "vitest": "^5.1.2"
+  }
+}

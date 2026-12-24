@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/hchase-zhang/human-review-marker/spec/marks.schema.json",
+  "title": "Human Review Marker marks file",
+  "description": "Local review marks stored at .human-review-marker/marks.json in a workspace folder. Line numbers are 0-based and inclusive.",
+  "type": "object",
+  "required": ["version", "files"],
+  "additionalProperties": false,
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "files": {
+      "type": "object",
+      "description": "Marks keyed by workspace-folder-relative POSIX path.",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["marks"],
+        "additionalProperties": false,
+        "properties": {
+          "marks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["id", "startLine", "endLine", "state", "textHash", "markedAt"],
+              "additionalProperties": false,
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "startLine": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "endLine": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Inclusive end line; must be greater than or equal to startLine."
+                },
+                "state": {
+                  "enum": ["reviewed", "question"]
+                },
+                "textHash": {
+                  "type": "string",
+                  "pattern": "^sha256:[0-9a-f]{64}$",
+                  "description": "SHA-256 of the marked lines joined with '\\n', without a trailing newline."
+                },
+                "markedAt": {
+                  "type": "string",
+                  "format": "date-time"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

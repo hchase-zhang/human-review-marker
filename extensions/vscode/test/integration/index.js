@@ -1,0 +1,262 @@
+const vscode = require('vscode');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function waitFor(predicate, message, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastError;
+  while (Date.now() < deadline) {
+    try {
+      const value = await predicate();
+      if (value) {
+        return value;
+      }
+    } catch (error) {
+      lastError = error;
+    }
+    await sleep(50);
+  }
+  throw new Error(`Timed out waiting for: ${message}${lastError ? ` (${lastError.message})` : ''}`);
+}
+
+async function runTests() {
+  const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+  assert.ok(workspaceFolder, 'expected an open workspace folder');
+  const root = workspaceFolder.uri.fsPath;
+  const marksPath = path.join(root, '.human-review-marker', 'marks.json');
+  const samplePath = path.join(root, 'sample.ts');
+
+  const readFileMarks = async () => {
+    if (!fs.existsSync(marksPath)) {
+      return [];
+    }
+    const parsed = JSON.parse(await fs.promises.readFile(marksPath, 'utf8'));
+    return parsed.files?.['sample.ts']?.marks ?? [];
+  };
+  const waitMarks = (predicate, message) =>
+    waitFor(
+      async () => {
+        const marks = await readFileMarks();
+        return predicate(marks) ? marks : undefined;
+      },
+      message,
+    );
+
+  const document = await vscode.workspace.openTextDocument(samplePath);
+  const editor = await vscode.window.showTextDocument(document);
+  const selectLines = (targetEditor, startLine, endLine) => {
+    const targetDocument = targetEditor.document;
+    targetEditor.selection = new vscode.Selection(
+      startLine,
+      0,
+      endLine,
+      targetDocument.lineAt(endLine).text.length,
+    );
+  };
+
+  let marks;
+
+  // 0. Mark lines 2-3 as Reviewed and check persistence.
+  selectLines(editor, 2, 3);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  marks = await waitMarks((value) => value.length === 1, 'reviewed mark saved to disk');
+  assert.equal(marks[0].startLine, 2);
+  assert.equal(marks[0].endLine, 3);
+  assert.equal(marks[0].state, 'reviewed');
+  assert.match(marks[0].textHash, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(marks[0].textHash, 'sha256:' + require('node:crypto').createHash('sha256').update('const two = 2;\nconst three = 3;').digest('hex'));
+
+  // 1. Mark as Question over the same range overrides the state.
+  selectLines(editor, 2, 3);
+  await vscode.commands.executeCommand('reviewMarker.markQuestion');
+  marks = await waitMarks(
+    (value) => value.length === 1 && value[0].state === 'question',
+    'question state saved to disk',
+  );
+  assert.equal(marks[0].startLine, 2);
+  assert.equal(marks[0].endLine, 3);
+
+  // 2. Clear Marks in Selection removes the marks in the selection.
+  selectLines(editor, 2, 3);
+  await vscode.commands.executeCommand('reviewMarker.clearSelectionMarks');
+  marks = await waitMarks((value) => value.length === 0, 'mark removed from disk');
+  assert.deepEqual(marks, []);
+
+  // 3. Mark is idempotent; Clear selection splits marks and clears multiple marks.
+  selectLines(editor, 1, 3);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  marks = await waitMarks(
+    (value) => value.length === 1 && value[0].startLine === 1 && value[0].endLine === 3,
+    'mark lines 1-3 reviewed',
+  );
+  const firstId = marks[0].id;
+  const firstMarkedAt = marks[0].markedAt;
+  selectLines(editor, 1, 3);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  await sleep(300);
+  marks = await readFileMarks();
+  assert.equal(marks.length, 1);
+  assert.equal(marks[0].id, firstId);
+  assert.equal(marks[0].markedAt, firstMarkedAt);
+  selectLines(editor, 2, 2);
+  await vscode.commands.executeCommand('reviewMarker.clearSelectionMarks');
+  marks = await waitMarks(
+    (value) =>
+      value.length === 2 &&
+      value[0].startLine === 1 &&
+      value[0].endLine === 1 &&
+      value[1].startLine === 3 &&
+      value[1].endLine === 3,
+    'clear selection splits a mark into two',
+  );
+  assert.equal(marks[0].state, 'reviewed');
+  assert.equal(marks[1].state, 'reviewed');
+  selectLines(editor, 0, 5);
+  await vscode.commands.executeCommand('reviewMarker.clearSelectionMarks');
+  marks = await waitMarks((value) => value.length === 0, 'clear selection removes all remaining marks');
+  assert.deepEqual(marks, []);
+
+  // 4. Insert a line at the top: the mark shifts down and keeps its hash.
+  selectLines(editor, 2, 2);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  marks = await waitMarks(
+    (value) => value.length === 1 && value[0].startLine === 2 && value[0].endLine === 2,
+    'single-line mark saved',
+  );
+  const originalHash = marks[0].textHash;
+  await editor.edit((builder) => builder.insert(new vscode.Position(0, 0), '// inserted top\n'));
+  marks = await waitMarks(
+    (value) => value.length === 1 && value[0].startLine === 3 && value[0].endLine === 3,
+    'mark shifted down after inserting a line at the top',
+  );
+  assert.equal(marks[0].textHash, originalHash);
+  assert.equal(document.lineAt(3).text, 'const two = 2;');
+
+  // 5. Editing the marked line removes the mark (no color / no stale state).
+  await editor.edit((builder) => builder.replace(document.lineAt(3).range, 'const two = 22;'));
+  marks = await waitMarks((value) => value.length === 0, 'mark removed after editing marked line');
+  assert.deepEqual(marks, []);
+
+  // 6. Multiple edits in one batch above the mark.
+  selectLines(editor, 1, 2);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  await waitMarks(
+    (value) => value.length === 1 && value[0].startLine === 1 && value[0].endLine === 2,
+    'mark lines 1-2 saved',
+  );
+  await editor.edit((builder) => {
+    builder.insert(new vscode.Position(0, 0), '// A\n');
+    builder.insert(new vscode.Position(1, 0), '// B\n');
+  });
+  marks = await waitMarks(
+    (value) => value.length === 1 && value[0].startLine === 3 && value[0].endLine === 4,
+    'mark shifted by two batched edits above it',
+  );
+  assert.equal(document.lineAt(3).text, 'const zero = 0;');
+  assert.equal(document.lineAt(4).text, 'const one = 1;');
+  assert.equal(marks[0].state, 'reviewed');
+
+  // 7. Clear all marks in the file.
+  await vscode.commands.executeCommand('reviewMarker.clearFileMarks');
+  marks = await waitMarks((value) => value.length === 0, 'all marks cleared');
+  assert.deepEqual(marks, []);
+
+  // 8. Question marks are invalidated by edits too.
+  selectLines(editor, 2, 2);
+  await vscode.commands.executeCommand('reviewMarker.markQuestion');
+  await waitMarks(
+    (value) => value.length === 1 && value[0].state === 'question' && value[0].startLine === 2,
+    'question mark saved',
+  );
+  await editor.edit((builder) => builder.replace(document.lineAt(2).range, '// B changed'));
+  marks = await waitMarks((value) => value.length === 0, 'question mark removed after edit');
+  assert.deepEqual(marks, []);
+
+  // 9. Empty selection does nothing.
+  editor.selection = new vscode.Selection(0, 0, 0, 0);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  await sleep(300);
+  assert.deepEqual(await readFileMarks(), []);
+
+  // 10. External changes while the editor is closed: a marked line edited on disk
+  //     must not stay marked, whether VS Code reloads the open document or the
+  //     extension validates it when reopened.
+  selectLines(editor, 3, 3);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  await waitMarks(
+    (value) => value.length === 1 && value[0].startLine === 3 && value[0].endLine === 3,
+    'mark line 3 saved before close test',
+  );
+  await vscode.commands.executeCommand('workbench.action.files.saveAll');
+  await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+  const diskText = await fs.promises.readFile(samplePath, 'utf8');
+  const editedOnDisk = `// external top line\n${diskText.replace('const zero = 0;', 'const zero = 999;')}`;
+  await fs.promises.writeFile(samplePath, editedOnDisk, 'utf8');
+  const reopened = await vscode.workspace.openTextDocument(samplePath);
+  const reopenedEditor = await vscode.window.showTextDocument(reopened);
+  marks = await waitMarks((value) => value.length === 0, 'mark removed after marked line changed on disk');
+  assert.deepEqual(marks, []);
+
+  // 11. External insertion above a mark while closed: the mark must either be
+  //     removed or moved to still point at the exact recorded text (never a
+  //     silent mismatch).
+  selectLines(reopenedEditor, 1, 1);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  const persisted = await waitMarks(
+    (value) => value.length === 1 && value[0].startLine === 1 && value[0].endLine === 1,
+    'mark line 1 saved before external insertion test',
+  );
+  const expectedHash = persisted[0].textHash;
+  await vscode.commands.executeCommand('workbench.action.files.saveAll');
+  await vscode.commands.executeCommand('workbench.action.closeAllEditors');
+  const diskTextBeforeInsert = await fs.promises.readFile(samplePath, 'utf8');
+  await fs.promises.writeFile(samplePath, `// another external top line\n${diskTextBeforeInsert}`, 'utf8');
+  const reopenedAgain = await vscode.workspace.openTextDocument(samplePath);
+  const reopenedAgainEditor = await vscode.window.showTextDocument(reopenedAgain);
+  const finalMarks = await waitFor(
+    async () => {
+      const value = await readFileMarks();
+      if (value.length === 0) {
+        return { kind: 'removed' };
+      }
+      if (value.length === 1 && value[0].startLine === 2 && value[0].endLine === 2) {
+        return { kind: 'shifted', mark: value[0] };
+      }
+      return undefined;
+    },
+    'mark removed or shifted honestly after external insertion above',
+  );
+  if (finalMarks.kind === 'shifted') {
+    assert.equal(finalMarks.mark.textHash, expectedHash);
+    assert.equal(reopenedAgain.lineAt(2).text, '// A');
+    const crypto = require('node:crypto');
+    const actualHash = 'sha256:' + crypto.createHash('sha256').update(reopenedAgain.lineAt(2).text, 'utf8').digest('hex');
+    assert.equal(finalMarks.mark.textHash, actualHash);
+  }
+  assert.ok(reopenedEditor);
+  assert.ok(reopenedAgainEditor);
+}
+
+module.exports = {
+  async run() {
+    const resultPath = process.env.HRM_TEST_RESULT;
+    try {
+      await runTests();
+      if (resultPath) {
+        fs.writeFileSync(resultPath, JSON.stringify({ ok: true }), 'utf8');
+      }
+    } catch (error) {
+      if (resultPath) {
+        fs.writeFileSync(
+          resultPath,
+          JSON.stringify({ ok: false, error: error && error.stack ? error.stack : String(error) }),
+          'utf8',
+        );
+      }
+      throw error;
+    }
+  },
+};
