@@ -79,6 +79,23 @@ describe('applyTextChangesToMarks', () => {
     expect(result).toEqual([]);
   });
 
+  it('invalidates only the edited block when adjacent same-state blocks are separate', () => {
+    const first = applyMarkState([], BASE, 0, 1, 'reviewed', {
+      now: '2026-12-24T10:00:00.000Z',
+      newId: () => 'm1',
+    });
+    const second = applyMarkState(first, BASE, 2, 3, 'reviewed', {
+      now: '2026-12-24T10:00:00.000Z',
+      newId: () => 'm2',
+    });
+    const after = ['line0', 'EDITED', 'line2', 'line3', 'line4', 'line5', 'line6', 'line7'];
+    const result = applyTextChangesToMarks(second, [change(1, 0, 1, 5, 'EDITED')], after);
+
+    expect(result).toEqual([
+      expect.objectContaining({ id: 'm2', startLine: 2, endLine: 3, state: 'reviewed' }),
+    ]);
+  });
+
   it('removes a mark when a single marked line is edited', () => {
     const marks = reviewedMark(3, 3);
     const after = [...BASE];

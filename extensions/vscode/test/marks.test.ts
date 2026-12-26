@@ -65,7 +65,7 @@ describe('applyMarkState', () => {
     expect(updated).toEqual(marked);
   });
 
-  it('extends and merges adjacent reviewed marks when marking a partially covered range', () => {
+  it('keeps adjacent reviewed blocks separate when marking a partially covered range', () => {
     const marked = applyMarkState([], LINES, 2, 4, 'reviewed', context());
     const updated = applyMarkState(marked, LINES, 4, 6, 'reviewed', context(10, '2026-12-24T11:00:00.000Z'));
 
@@ -73,15 +73,33 @@ describe('applyMarkState', () => {
       {
         id: 'm1',
         startLine: 2,
+        endLine: 3,
+        state: 'reviewed',
+        textHash: hashMarkedLines(LINES, 2, 3),
+        markedAt: '2026-12-24T10:00:00.000Z',
+      },
+      {
+        id: 'm10',
+        startLine: 4,
         endLine: 6,
         state: 'reviewed',
-        textHash: hashMarkedLines(LINES, 2, 6),
-        markedAt: '2026-12-24T10:00:00.000Z',
+        textHash: hashMarkedLines(LINES, 4, 6),
+        markedAt: '2026-12-24T11:00:00.000Z',
       },
     ]);
   });
 
-  it('fills a gap between two reviewed marks and merges them into one', () => {
+  it('does not merge two separately created adjacent same-state blocks', () => {
+    const first = applyMarkState([], LINES, 0, 1, 'reviewed', context());
+    const second = applyMarkState(first, LINES, 2, 3, 'reviewed', context(10));
+
+    expect(second).toEqual([
+      expect.objectContaining({ id: 'm1', startLine: 0, endLine: 1, state: 'reviewed' }),
+      expect.objectContaining({ id: 'm10', startLine: 2, endLine: 3, state: 'reviewed' }),
+    ]);
+  });
+
+  it('fills a gap between two reviewed marks with one mark covering the whole range', () => {
     const first = applyMarkState([], LINES, 2, 2, 'reviewed', context());
     const second = applyMarkState(first, LINES, 4, 4, 'reviewed', context(10));
     const updated = applyMarkState(second, LINES, 2, 4, 'reviewed', context(20, '2026-12-24T12:00:00.000Z'));
@@ -411,9 +429,17 @@ describe('stale mark handling', () => {
     expect(normalized).toEqual(marked);
   });
 
-  it('normalizeMarks recomputes the hash when merging adjacent same-state marks', () => {
+  it('normalizeMarks keeps adjacent same-state marks separate with their original hashes', () => {
     const first = applyMarkState([], LINES, 1, 1, 'reviewed', context());
     const second = applyMarkState([], LINES, 2, 3, 'reviewed', context(10));
+    const normalized = normalizeMarks([...first, ...second], LINES);
+
+    expect(normalized).toEqual([...first, ...second]);
+  });
+
+  it('normalizeMarks trims overlapping same-state marks instead of merging them', () => {
+    const first = applyMarkState([], LINES, 1, 3, 'reviewed', context());
+    const second = applyMarkState([], LINES, 3, 5, 'reviewed', context(10));
     const normalized = normalizeMarks([...first, ...second], LINES);
 
     expect(normalized).toEqual([
@@ -423,6 +449,13 @@ describe('stale mark handling', () => {
         endLine: 3,
         state: 'reviewed',
         textHash: hashMarkedLines(LINES, 1, 3),
+      }),
+      expect.objectContaining({
+        id: 'm10',
+        startLine: 4,
+        endLine: 5,
+        state: 'reviewed',
+        textHash: hashMarkedLines(LINES, 4, 5),
       }),
     ]);
   });

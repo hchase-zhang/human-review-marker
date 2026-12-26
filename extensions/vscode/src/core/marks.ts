@@ -41,61 +41,39 @@ export function isRangeFullyCoveredByState(
 }
 
 /**
- * Sort marks, merge adjacent marks of the same state, and recompute hashes only
- * for marks whose ranges changed during normalization. Hashes of unchanged
- * marks are preserved so stale marks are never laundered into fresh hashes.
- * Overlapping marks are resolved defensively (kept marks win over later ones).
+ * Sort marks and resolve overlaps defensively. Each separately created block
+ * keeps its own id, range, and hash: adjacent marks of the same state are
+ * intentionally NOT merged, so editing one block only invalidates that block.
+ * Overlapping marks are resolved by keeping the mark that starts earlier and
+ * trimming the overlapping head off the later one (recomputing its hash), or
+ * dropping the later one when it is fully covered. Hashes of unchanged marks
+ * are preserved so stale marks are never laundered into fresh hashes.
  */
 export function normalizeMarks(marks: readonly Mark[], lines: readonly string[]): Mark[] {
   const valid = marks.filter(
     (mark) => mark.startLine >= 0 && mark.endLine >= mark.startLine && mark.endLine < lines.length,
   );
   const sorted = [...valid].sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
-  const merged: { mark: Mark; needsHash: boolean }[] = [];
+  const result: Mark[] = [];
 
   for (const mark of sorted) {
-    const last = merged[merged.length - 1];
-    if (!last) {
-      merged.push({ mark: { ...mark }, needsHash: false });
+    const previous = result[result.length - 1];
+    if (!previous || mark.startLine > previous.endLine) {
+      result.push({ ...mark });
       continue;
     }
 
-    const lastMark = last.mark;
-    if (mark.startLine <= lastMark.endLine) {
-      if (mark.state !== lastMark.state) {
-        const trimmedStart = lastMark.endLine + 1;
-        if (trimmedStart <= mark.endLine) {
-          merged.push({
-            mark: { ...mark, startLine: trimmedStart },
-            needsHash: true,
-          });
-        }
-        continue;
-      }
-      if (mark.endLine > lastMark.endLine) {
-        lastMark.endLine = mark.endLine;
-        last.needsHash = true;
-      }
-      lastMark.markedAt = earlierTimestamp(lastMark.markedAt, mark.markedAt);
-      continue;
+    const trimmedStart = previous.endLine + 1;
+    if (trimmedStart <= mark.endLine) {
+      result.push({
+        ...mark,
+        startLine: trimmedStart,
+        textHash: hashMarkedLines(lines, trimmedStart, mark.endLine),
+      });
     }
-
-    if (mark.startLine === lastMark.endLine + 1 && mark.state === lastMark.state) {
-      lastMark.endLine = mark.endLine;
-      last.needsHash = true;
-      lastMark.markedAt = earlierTimestamp(lastMark.markedAt, mark.markedAt);
-      continue;
-    }
-
-    merged.push({ mark: { ...mark }, needsHash: false });
   }
 
-  return merged.map(({ mark, needsHash }) => {
-    if (needsHash) {
-      mark.textHash = hashMarkedLines(lines, mark.startLine, mark.endLine);
-    }
-    return mark;
-  });
+  return result;
 }
 
 interface CroppedMarks {
@@ -160,7 +138,7 @@ function cropMarksAroundRange(
  * - Stale marks (whose recorded text hash no longer matches `lines`) are
  *   dropped before applying the change; existing marks are never refreshed.
  * - The whole range gets `state`, replacing/cropping marks of the other state
- *   inside the range and merging adjacent marks of the same state.
+ *   inside the range; adjacent marks of the same state stay separate blocks.
  * - Re-marking a range that is already entirely `state` is a no-op (existing
  *   mark ids and timestamps are preserved).
  * - Removing marks is done separately with {@link clearMarksInRange}.
@@ -282,8 +260,4 @@ export function marksEqual(a: readonly Mark[], b: readonly Mark[]): boolean {
     }
   }
   return true;
-}
-
-function earlierTimestamp(a: string, b: string): string {
-  return a <= b ? a : b;
 }
