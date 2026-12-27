@@ -1,4 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -38,6 +39,32 @@ fs.mkdirSync(workspaceDir, { recursive: true });
 fs.writeFileSync(
   path.join(workspaceDir, 'sample.ts'),
   ['const zero = 0;', 'const one = 1;', 'const two = 2;', 'const three = 3;', 'const four = 4;', ''].join('\n'),
+  'utf8',
+);
+fs.mkdirSync(path.join(workspaceDir, '.human-review-marker'), { recursive: true });
+fs.writeFileSync(
+  path.join(workspaceDir, '.human-review-marker', 'marks.json'),
+  `${JSON.stringify(
+    {
+      version: 1,
+      files: {
+        'startup-missing/orphan.ts': {
+          marks: [
+            {
+              id: 'startup-orphan',
+              startLine: 0,
+              endLine: 0,
+              state: 'reviewed',
+              textHash: `sha256:${crypto.createHash('sha256').update('const missing = 0;', 'utf8').digest('hex')}`,
+              markedAt: new Date().toISOString(),
+            },
+          ],
+        },
+      },
+    },
+    null,
+    2,
+  )}\n`,
   'utf8',
 );
 

@@ -24,6 +24,7 @@ import type { MarkStore } from './store';
 const REVIEWED_COLOR_DEFAULT = 'rgba(46, 160, 67, 0.18)';
 const QUESTION_COLOR_DEFAULT = 'rgba(210, 153, 34, 0.22)';
 const PENDING_SAVE_TIMEOUT_MILLISECONDS = 5000;
+const DELETED_SOURCE_SETTLE_MILLISECONDS = 150;
 
 export interface ReviewMarkerControllerOptions {
   extensionUri: vscode.Uri;
@@ -51,6 +52,7 @@ export class ReviewMarkerController implements vscode.Disposable {
   private readonly folderWatchers = new Map<string, FolderWatcher>();
   private readonly pendingSaveDocuments = new Set<string>();
   private readonly pendingSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly pendingDeleteTimers = new Set<ReturnType<typeof setTimeout>>();
   private reviewedDecoration!: vscode.TextEditorDecorationType;
   private questionDecoration!: vscode.TextEditorDecorationType;
   private disposed = false;
@@ -66,6 +68,7 @@ export class ReviewMarkerController implements vscode.Disposable {
   async initialize(): Promise<void> {
     for (const folder of vscode.workspace.workspaceFolders ?? []) {
       this.ensureFolderWatcher(folder);
+      await this.cleanMissingTrackedSources(folder);
     }
     for (const document of vscode.workspace.textDocuments) {
       await this.reconcileDocumentState(document);
@@ -197,6 +200,10 @@ export class ReviewMarkerController implements vscode.Disposable {
     for (const documentKey of [...this.pendingSaveDocuments]) {
       this.clearPendingSave(documentKey);
     }
+    for (const timer of this.pendingDeleteTimers) {
+      clearTimeout(timer);
+    }
+    this.pendingDeleteTimers.clear();
     for (const watcherEntry of this.folderWatchers.values()) {
       watcherEntry.marksWatcher.dispose();
       watcherEntry.sourceWatcher.dispose();
@@ -225,6 +232,7 @@ export class ReviewMarkerController implements vscode.Disposable {
           const folders = vscode.workspace.workspaceFolders ?? [];
           for (const folder of folders) {
             await this.store.reloadFolder(folder);
+            await this.cleanMissingTrackedSources(folder);
             for (const relativePath of this.store.getTrackedFilePaths(folder)) {
               const uri = vscode.Uri.joinPath(folder.uri, ...relativePath.split('/'));
               await this.pruneStaleMarksForSource(folder, relativePath, uri);
@@ -292,6 +300,7 @@ export class ReviewMarkerController implements vscode.Disposable {
     for (const folder of event.added) {
       await this.store.ensureFolderLoaded(folder);
       this.ensureFolderWatcher(folder);
+      await this.cleanMissingTrackedSources(folder);
     }
     for (const document of vscode.workspace.textDocuments) {
       await this.reconcileDocumentState(document);
@@ -330,11 +339,29 @@ export class ReviewMarkerController implements vscode.Disposable {
         this.renderVisibleEditors();
       });
     };
+    const handleSourceDelete = (uri: vscode.Uri) => {
+      const relativePath = workspaceRelativePath(folder, uri);
+      if (!relativePath || isMarksStoragePath(relativePath)) {
+        return;
+      }
+      // File operations such as IDE renames also delete the old path; waiting
+      // briefly lets an IDE rename transaction move the entries first.
+      const timer = setTimeout(() => {
+        this.pendingDeleteTimers.delete(timer);
+        void this.runSafely('external source delete', async () => {
+          await this.cleanMarksForDeletedSource(folder, relativePath, uri);
+          this.renderVisibleEditors();
+        });
+      }, DELETED_SOURCE_SETTLE_MILLISECONDS);
+      timer.unref?.();
+      this.pendingDeleteTimers.add(timer);
+    };
     const subscriptions = [
       marksWatcher.onDidCreate(reloadMarks),
       marksWatcher.onDidChange(reloadMarks),
       marksWatcher.onDidDelete(reloadMarks),
       sourceWatcher.onDidChange(handleSourceChange),
+      sourceWatcher.onDidDelete(handleSourceDelete),
     ];
     this.folderWatchers.set(key, { marksWatcher, sourceWatcher, subscriptions });
   }
@@ -401,6 +428,66 @@ export class ReviewMarkerController implements vscode.Disposable {
       this.output.appendLine(
         `[review] Removed ${removedCount} mark(s) from ${relativePath} because the source file changed.`,
       );
+    }
+  }
+
+  private async cleanMarksForDeletedSource(
+    folder: vscode.WorkspaceFolder,
+    relativePath: string,
+    uri: vscode.Uri,
+  ): Promise<void> {
+    if (isMarksStoragePath(relativePath)) {
+      return;
+    }
+    if (this.pendingSaveDocuments.has(uri.toString())) {
+      return;
+    }
+    if (await this.sourceUriExists(uri)) {
+      return;
+    }
+    const result = await this.store.deleteFileMarksForPaths(folder, [relativePath]);
+    if (result.status === 'written' && result.removedMarks > 0) {
+      this.output.appendLine(
+        `[review] Removed ${result.removedMarks} mark(s) for ${relativePath} because the source file was deleted.`,
+      );
+    }
+  }
+
+  private async cleanMissingTrackedSources(folder: vscode.WorkspaceFolder): Promise<void> {
+    const missingPaths: string[] = [];
+    for (const relativePath of this.store.getTrackedFilePaths(folder)) {
+      if (isMarksStoragePath(relativePath)) {
+        continue;
+      }
+      const uri = vscode.Uri.joinPath(folder.uri, ...relativePath.split('/'));
+      if (this.pendingSaveDocuments.has(uri.toString())) {
+        continue;
+      }
+      if (!(await this.sourceUriExists(uri))) {
+        missingPaths.push(relativePath);
+      }
+    }
+    if (missingPaths.length === 0) {
+      return;
+    }
+    const result = await this.store.deleteFileMarksForPaths(folder, missingPaths);
+    if (result.status === 'written' && result.removedMarks > 0) {
+      this.output.appendLine(
+        `[review] Removed ${result.removedMarks} mark(s) for ${missingPaths.length} missing source file(s).`,
+      );
+    }
+  }
+
+  private async sourceUriExists(uri: vscode.Uri): Promise<boolean> {
+    try {
+      const stat = await vscode.workspace.fs.stat(uri);
+      return (stat.type & vscode.FileType.Directory) === 0;
+    } catch (error) {
+      if (isFileNotFound(error)) {
+        return false;
+      }
+      this.logError('check source file', error);
+      return true;
     }
   }
 

@@ -3,6 +3,7 @@ import { TextDecoder, TextEncoder } from 'node:util';
 import * as vscode from 'vscode';
 import { MarksFilePersistence } from './core/marks-persistence';
 import type { MarksStorageAdapter, MarksTransactionStatus } from './core/marks-persistence';
+import { isPathAtOrUnder } from './core/source-cleanup';
 import { MARKS_DIRECTORY } from './core/types';
 import type { FileMarks, Mark } from './core/types';
 import { isFileNotFound, workspaceRelativePath } from './paths';
@@ -13,6 +14,11 @@ interface FolderEntry {
   loaded: boolean;
   loading: Promise<void> | undefined;
   disposed: boolean;
+}
+
+export interface MarksDeletionResult {
+  status: MarksTransactionStatus;
+  removedMarks: number;
 }
 
 /**
@@ -111,14 +117,30 @@ export class MarkStore implements vscode.Disposable {
 
   /** Removes the marks entry for a path and for any entries under that directory prefix. */
   async deleteFileMarks(folder: vscode.WorkspaceFolder, relativePath: string): Promise<MarksTransactionStatus> {
+    const result = await this.deleteFileMarksForPaths(folder, [relativePath]);
+    return result.status;
+  }
+
+  /**
+   * Removes the marks entries for each path (and any entries under those
+   * directory prefixes) in one transaction.
+   */
+  async deleteFileMarksForPaths(
+    folder: vscode.WorkspaceFolder,
+    relativePaths: readonly string[],
+  ): Promise<MarksDeletionResult> {
     const entry = await this.getLoadedEntry(folder);
     if (!entry) {
-      return 'failed';
+      return { status: 'failed', removedMarks: 0 };
     }
-    return entry.persistence.runTransaction((current) => {
-      removeMarksUnderPath(current.files, relativePath);
+    let removedMarks = 0;
+    const status = await entry.persistence.runTransaction((current) => {
+      for (const relativePath of relativePaths) {
+        removedMarks += removeMarksUnderPath(current.files, relativePath);
+      }
       return current;
     });
+    return { status, removedMarks };
   }
 
   removeFolders(folders: readonly vscode.WorkspaceFolder[]): void {
@@ -268,12 +290,19 @@ export class MarkStore implements vscode.Disposable {
   }
 }
 
-function removeMarksUnderPath(files: Record<string, FileMarks>, relativePath: string): void {
+function removeMarksUnderPath(files: Record<string, FileMarks>, relativePath: string): number {
+  let removedMarks = 0;
   for (const key of Object.keys(files)) {
-    if (key === relativePath || key.startsWith(`${relativePath}/`)) {
-      delete files[key];
+    if (!isPathAtOrUnder(key, relativePath)) {
+      continue;
     }
+    const entry = files[key];
+    if (entry) {
+      removedMarks += entry.marks.length;
+    }
+    delete files[key];
   }
+  return removedMarks;
 }
 
 function mapRenamedPath(key: string, oldRelativePath: string, newRelativePath: string): string | undefined {

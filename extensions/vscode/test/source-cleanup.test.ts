@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isMarksStoragePath, shouldPruneStaleMarks } from '../src/core/source-cleanup';
+import { isMarksStoragePath, isPathAtOrUnder, shouldPruneStaleMarks } from '../src/core/source-cleanup';
 
 describe('isMarksStoragePath', () => {
   it('matches the marks directory and files inside it', () => {
@@ -12,6 +12,20 @@ describe('isMarksStoragePath', () => {
     expect(isMarksStoragePath('src/sample.ts')).toBe(false);
     expect(isMarksStoragePath('human-review-marker.ts')).toBe(false);
     expect(isMarksStoragePath('.human-review-marker-notes/file.md')).toBe(false);
+  });
+});
+
+describe('isPathAtOrUnder', () => {
+  it('matches the path itself and nested paths', () => {
+    expect(isPathAtOrUnder('src/deleted.ts', 'src/deleted.ts')).toBe(true);
+    expect(isPathAtOrUnder('src/deleted.ts/index.ts', 'src/deleted.ts')).toBe(true);
+    expect(isPathAtOrUnder('src/dir/nested/file.ts', 'src/dir')).toBe(true);
+  });
+
+  it('does not match sibling paths that share a prefix', () => {
+    expect(isPathAtOrUnder('src/deleted.ts.bak', 'src/deleted.ts')).toBe(false);
+    expect(isPathAtOrUnder('src/dir2/file.ts', 'src/dir')).toBe(false);
+    expect(isPathAtOrUnder('src/file.ts', 'src/dir')).toBe(false);
   });
 });
 

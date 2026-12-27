@@ -60,6 +60,13 @@ async function runTests() {
       },
       message,
     );
+  const readMarksFiles = async () => {
+    if (!fs.existsSync(marksPath)) {
+      return {};
+    }
+    const parsed = JSON.parse(await fs.promises.readFile(marksPath, 'utf8'));
+    return parsed.files ?? {};
+  };
 
   const document = await vscode.workspace.openTextDocument(samplePath);
   const editor = await vscode.window.showTextDocument(document);
@@ -84,6 +91,12 @@ async function runTests() {
   };
 
   let marks;
+
+  // Startup orphan scan removes entries whose source file no longer exists.
+  await waitFor(
+    async () => !(await readMarksFiles())['startup-missing/orphan.ts'],
+    'startup orphan marks entry cleaned',
+  );
 
   // 0. Mark lines 2-3 as Reviewed and check persistence.
   selectLines(editor, 2, 3);
@@ -470,6 +483,150 @@ async function runTests() {
   await fs.promises.writeFile(unmarkedSourcePath, 'const value = 2;\n', 'utf8');
   await sleep(500);
   assert.equal(await readMarksRaw(), rawBeforeUnmarkedEdit);
+
+  // 16. Externally deleting a marked source file removes its marks entry.
+  const externalDeletePath = path.join(root, 'external-delete.ts');
+  await fs.promises.writeFile(
+    externalDeletePath,
+    'const alpha = 1;\nconst beta = 2;\n',
+    'utf8',
+  );
+  const externalDeleteDocument = await vscode.workspace.openTextDocument(externalDeletePath);
+  const externalDeleteEditor = await vscode.window.showTextDocument(externalDeleteDocument);
+  selectLines(externalDeleteEditor, 0, 0);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  await waitFor(
+    async () => ((await readMarksFiles())['external-delete.ts']?.marks?.length ?? 0) === 1,
+    'external delete mark saved',
+  );
+  await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+  await fs.promises.rm(externalDeletePath);
+  await waitFor(
+    async () => !(await readMarksFiles())['external-delete.ts'],
+    'marks entry removed after external source deletion',
+  );
+
+  // 17. External rename only cleans the old path; the new path gets no marks.
+  const externalRenamePath = path.join(root, 'external-rename.ts');
+  await fs.promises.writeFile(externalRenamePath, 'const renamed = 1;\n', 'utf8');
+  const externalRenameDocument = await vscode.workspace.openTextDocument(externalRenamePath);
+  const externalRenameEditor = await vscode.window.showTextDocument(externalRenameDocument);
+  selectLines(externalRenameEditor, 0, 0);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  await waitFor(
+    async () => ((await readMarksFiles())['external-rename.ts']?.marks?.length ?? 0) === 1,
+    'external rename mark saved',
+  );
+  await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+  const externalRenamedPath = path.join(root, 'external-renamed.ts');
+  await fs.promises.rename(externalRenamePath, externalRenamedPath);
+  await waitFor(
+    async () => {
+      const files = await readMarksFiles();
+      return !files['external-rename.ts'] && !files['external-renamed.ts'];
+    },
+    'marks entry cleaned after external rename without migrating',
+  );
+
+  // 18. Externally deleting a directory cleans entries under that prefix.
+  const externalDirectoryPath = path.join(root, 'external-dir');
+  const externalNestedDirectoryPath = path.join(externalDirectoryPath, 'nested');
+  await fs.promises.mkdir(externalNestedDirectoryPath, { recursive: true });
+  await fs.promises.writeFile(path.join(externalDirectoryPath, 'a.ts'), 'const a = 1;\n', 'utf8');
+  await fs.promises.writeFile(
+    path.join(externalNestedDirectoryPath, 'b.ts'),
+    'const b = 2;\n',
+    'utf8',
+  );
+  const filesBeforeDirectoryMarks = await readMarksFiles();
+  await writeMarksFile({
+    ...filesBeforeDirectoryMarks,
+    'external-dir/a.ts': {
+      marks: [
+        {
+          id: 'dir-a',
+          startLine: 0,
+          endLine: 0,
+          state: 'reviewed',
+          textHash: computeLineHash('const a = 1;'),
+          markedAt: new Date().toISOString(),
+        },
+      ],
+    },
+    'external-dir/nested/b.ts': {
+      marks: [
+        {
+          id: 'dir-b',
+          startLine: 0,
+          endLine: 0,
+          state: 'reviewed',
+          textHash: computeLineHash('const b = 2;'),
+          markedAt: new Date().toISOString(),
+        },
+      ],
+    },
+  });
+  await sleep(700);
+  await fs.promises.rm(externalDirectoryPath, { recursive: true, force: true });
+  await waitFor(
+    async () => {
+      const files = await readMarksFiles();
+      return !files['external-dir/a.ts'] && !files['external-dir/nested/b.ts'];
+    },
+    'marks entries removed after external directory deletion',
+  );
+
+  // 19. IDE rename migrates marks to the new path.
+  const ideRenamePath = path.join(root, 'ide-rename.ts');
+  await fs.promises.writeFile(ideRenamePath, 'const moved = 1;\n', 'utf8');
+  const ideRenameDocument = await vscode.workspace.openTextDocument(ideRenamePath);
+  const ideRenameEditor = await vscode.window.showTextDocument(ideRenameDocument);
+  selectLines(ideRenameEditor, 0, 0);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  const ideRenameMarks = await waitFor(
+    async () => {
+      const entry = (await readMarksFiles())['ide-rename.ts'];
+      return entry?.marks?.length === 1 ? entry.marks : undefined;
+    },
+    'IDE rename baseline mark saved',
+  );
+  const ideRenameMarkId = ideRenameMarks[0].id;
+  await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+  const ideRenamedPath = path.join(root, 'ide-renamed.ts');
+  const ideRenameEdit = new vscode.WorkspaceEdit();
+  ideRenameEdit.renameFile(vscode.Uri.file(ideRenamePath), vscode.Uri.file(ideRenamedPath));
+  assert.equal(await vscode.workspace.applyEdit(ideRenameEdit), true);
+  await waitFor(
+    async () => {
+      const files = await readMarksFiles();
+      return (
+        !files['ide-rename.ts'] &&
+        files['ide-renamed.ts']?.marks?.length === 1 &&
+        files['ide-renamed.ts'].marks[0].id === ideRenameMarkId
+      );
+    },
+    'IDE rename migrated marks to the new path',
+  );
+
+  // 20. IDE delete removes the marks entry for the deleted file.
+  const ideDeletePath = path.join(root, 'ide-delete.ts');
+  await fs.promises.writeFile(ideDeletePath, 'const gone = 1;\n', 'utf8');
+  const ideDeleteDocument = await vscode.workspace.openTextDocument(ideDeletePath);
+  const ideDeleteEditor = await vscode.window.showTextDocument(ideDeleteDocument);
+  selectLines(ideDeleteEditor, 0, 0);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  await waitFor(
+    async () => ((await readMarksFiles())['ide-delete.ts']?.marks?.length ?? 0) === 1,
+    'IDE delete baseline mark saved',
+  );
+  await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
+  const ideDeleteEdit = new vscode.WorkspaceEdit();
+  ideDeleteEdit.deleteFile(vscode.Uri.file(ideDeletePath));
+  assert.equal(await vscode.workspace.applyEdit(ideDeleteEdit), true);
+  await waitFor(
+    async () => !(await readMarksFiles())['ide-delete.ts'],
+    'marks entry removed after IDE delete',
+  );
 
   assert.ok(reopenedEditor);
   assert.ok(reopenedAgainEditor);

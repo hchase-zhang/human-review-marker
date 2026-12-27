@@ -17,6 +17,11 @@ export function isMarksStoragePath(relativePath: string): boolean {
   return relativePath === MARKS_DIRECTORY || relativePath.startsWith(`${MARKS_DIRECTORY}/`);
 }
 
+/** True when `filePath` equals `basePath` or is nested under that directory. */
+export function isPathAtOrUnder(filePath: string, basePath: string): boolean {
+  return filePath === basePath || filePath.startsWith(`${basePath}/`);
+}
+
 /**
  * Decides whether stale marks for a source file should be pruned in place after
  * the file changed on disk. Files without marks and marks storage files are
