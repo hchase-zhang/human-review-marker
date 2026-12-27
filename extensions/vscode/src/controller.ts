@@ -1,12 +1,22 @@
 import { randomUUID } from 'node:crypto';
+import { TextDecoder } from 'node:util';
 import * as vscode from 'vscode';
-import { applyTextChangesToMarks } from './core/changes';
 import type { TextChange } from './core/changes';
+import { resolveDocumentState } from './core/document-state';
+import {
+  applyDraftChanges,
+  clearAllInDraft,
+  clearRangeInDraft,
+  createMarkDraft,
+  createMarkDraftWithChanges,
+  markRangeInDraft,
+} from './core/draft';
+import type { MarkDraft } from './core/draft';
 import { applyMarkState, clearMarksInRange, validateMarksAgainstLines } from './core/marks';
 import { selectionToLineRange } from './core/selection';
 import { MARKS_FILE_RELATIVE_PATH } from './core/types';
 import type { MarkState } from './core/types';
-import { workspaceRelativePath } from './paths';
+import { isFileNotFound, workspaceRelativePath } from './paths';
 import type { MarkStore } from './store';
 
 const REVIEWED_COLOR_DEFAULT = 'rgba(46, 160, 67, 0.18)';
@@ -28,6 +38,7 @@ export class ReviewMarkerController implements vscode.Disposable {
   private readonly output: vscode.OutputChannel;
   private readonly extensionUri: vscode.Uri;
   private readonly disposables: vscode.Disposable[] = [];
+  private readonly drafts = new Map<string, MarkDraft>();
   private reviewedDecoration!: vscode.TextEditorDecorationType;
   private questionDecoration!: vscode.TextEditorDecorationType;
   private disposed = false;
@@ -42,6 +53,7 @@ export class ReviewMarkerController implements vscode.Disposable {
 
   async initialize(): Promise<void> {
     for (const document of vscode.workspace.textDocuments) {
+      await this.reconcileDocumentState(document);
       await this.validateDocument(document);
     }
     this.renderVisibleEditors();
@@ -69,15 +81,29 @@ export class ReviewMarkerController implements vscode.Disposable {
 
     const lines = getDocumentLines(document);
     await this.store.ensureFolderLoaded(target.folder);
-    const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) =>
-      applyMarkState(current, lines, range.startLine, range.endLine, state, {
+    if (await this.isDocumentInCleanState(document)) {
+      this.drafts.delete(document.uri.toString());
+      const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) =>
+        applyMarkState(current, lines, range.startLine, range.endLine, state, {
+          now: new Date().toISOString(),
+          newId: () => randomUUID(),
+        }),
+      );
+      if (status !== 'failed') {
+        this.renderVisibleEditors();
+      }
+      return;
+    }
+    const key = document.uri.toString();
+    const draft = this.getDraft(document, target);
+    this.drafts.set(
+      key,
+      markRangeInDraft(draft, lines, range.startLine, range.endLine, state, {
         now: new Date().toISOString(),
         newId: () => randomUUID(),
       }),
     );
-    if (status !== 'failed') {
-      this.renderVisibleEditors();
-    }
+    this.renderVisibleEditors();
   }
 
   async clearSelectionMarks(): Promise<void> {
@@ -102,12 +128,20 @@ export class ReviewMarkerController implements vscode.Disposable {
 
     const lines = getDocumentLines(document);
     await this.store.ensureFolderLoaded(target.folder);
-    const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) =>
-      clearMarksInRange(current, lines, range.startLine, range.endLine, () => randomUUID()),
-    );
-    if (status !== 'failed') {
-      this.renderVisibleEditors();
+    if (await this.isDocumentInCleanState(document)) {
+      this.drafts.delete(document.uri.toString());
+      const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) =>
+        clearMarksInRange(current, lines, range.startLine, range.endLine, () => randomUUID()),
+      );
+      if (status !== 'failed') {
+        this.renderVisibleEditors();
+      }
+      return;
     }
+    const key = document.uri.toString();
+    const draft = this.getDraft(document, target);
+    this.drafts.set(key, clearRangeInDraft(draft, lines, range.startLine, range.endLine, () => randomUUID()));
+    this.renderVisibleEditors();
   }
 
   async clearFileMarks(): Promise<void> {
@@ -116,7 +150,8 @@ export class ReviewMarkerController implements vscode.Disposable {
       void vscode.window.showWarningMessage('Human Review Marker: Open a text file first.');
       return;
     }
-    const target = this.resolveDocument(editor.document);
+    const document = editor.document;
+    const target = this.resolveDocument(document);
     if (!target) {
       void vscode.window.showWarningMessage(
         'Human Review Marker: Review marks can only be saved for files inside an open workspace folder on the local file system.',
@@ -124,10 +159,18 @@ export class ReviewMarkerController implements vscode.Disposable {
       return;
     }
     await this.store.ensureFolderLoaded(target.folder);
-    const status = await this.store.updateFileMarks(target.folder, target.relativePath, () => []);
-    if (status !== 'failed') {
-      this.renderVisibleEditors();
+    if (await this.isDocumentInCleanState(document)) {
+      this.drafts.delete(document.uri.toString());
+      const status = await this.store.updateFileMarks(target.folder, target.relativePath, () => []);
+      if (status !== 'failed') {
+        this.renderVisibleEditors();
+      }
+      return;
     }
+    const key = document.uri.toString();
+    const draft = this.getDraft(document, target);
+    this.drafts.set(key, clearAllInDraft(draft));
+    this.renderVisibleEditors();
   }
 
   dispose(): void {
@@ -135,6 +178,7 @@ export class ReviewMarkerController implements vscode.Disposable {
       return;
     }
     this.disposed = true;
+    this.drafts.clear();
     for (const disposable of this.disposables) {
       disposable.dispose();
     }
@@ -156,13 +200,20 @@ export class ReviewMarkerController implements vscode.Disposable {
       }),
       vscode.workspace.onDidOpenTextDocument((document) => {
         void this.runSafely('open check', async () => {
+          await this.reconcileDocumentState(document);
           await this.validateDocument(document);
           this.renderVisibleEditors();
         });
       }),
+      vscode.workspace.onDidCloseTextDocument((document) => {
+        this.drafts.delete(document.uri.toString());
+      }),
       vscode.workspace.onDidChangeTextDocument((event) => this.handleDocumentChanged(event)),
       vscode.workspace.onDidSaveTextDocument((document) => {
         void this.runSafely('save check', async () => {
+          if (this.resolveDocument(document) && (await this.isDocumentInCleanState(document))) {
+            this.drafts.delete(document.uri.toString());
+          }
           await this.validateDocument(document);
           this.renderVisibleEditors();
         });
@@ -191,6 +242,7 @@ export class ReviewMarkerController implements vscode.Disposable {
       await this.store.ensureFolderLoaded(folder);
     }
     for (const document of vscode.workspace.textDocuments) {
+      await this.reconcileDocumentState(document);
       await this.validateDocument(document);
     }
     this.renderVisibleEditors();
@@ -202,42 +254,112 @@ export class ReviewMarkerController implements vscode.Disposable {
     if (!target) {
       return;
     }
-    if (event.contentChanges.length === 0) {
-      return;
+    if (event.contentChanges.length > 0) {
+      // Snapshot the changed document synchronously with the event so later
+      // async work never pairs these changes with a newer document state.
+      const linesAfter = getDocumentLines(document);
+      const changes: TextChange[] = event.contentChanges.map((change) => ({
+        startLine: change.range.start.line,
+        startCharacter: change.range.start.character,
+        endLine: change.range.end.line,
+        endCharacter: change.range.end.character,
+        text: change.text,
+      }));
+      if (this.store.isFolderLoaded(target.folder)) {
+        this.applyDocumentChangeToDraft(document, target, changes, linesAfter);
+        this.renderVisibleEditors();
+      } else {
+        void this.runSafely('document change', async () => {
+          await this.store.ensureFolderLoaded(target.folder);
+          this.applyDocumentChangeToDraft(document, target, changes, linesAfter);
+          this.renderVisibleEditors();
+        });
+      }
     }
-    // Snapshot the changed document synchronously with the event so later
-    // async work never pairs these changes with a newer document state.
-    const linesAfter = getDocumentLines(document);
-    const changes: TextChange[] = event.contentChanges.map((change) => ({
-      startLine: change.range.start.line,
-      startCharacter: change.range.start.character,
-      endLine: change.range.end.line,
-      endCharacter: change.range.end.character,
-      text: change.text,
-    }));
-    void this.runSafely('document change', () => this.applyDocumentChanges(target, changes, linesAfter));
+    // Dirty flags and content changes can be delivered in separate events in
+    // either order, so every change event reconciles against the source file.
+    void this.runSafely('document state check', async () => {
+      await this.reconcileDocumentState(document);
+      await this.validateDocument(document);
+      this.renderVisibleEditors();
+    });
   }
 
-  private async applyDocumentChanges(
+  private applyDocumentChangeToDraft(
+    document: vscode.TextDocument,
     target: DocumentTarget,
     changes: readonly TextChange[],
     linesAfter: readonly string[],
-  ): Promise<void> {
+  ): void {
+    const key = document.uri.toString();
+    const existing = this.drafts.get(key);
+    if (existing) {
+      this.drafts.set(key, applyDraftChanges(existing, changes, linesAfter));
+      return;
+    }
+    const baseline = this.store.getMarks(target.folder, target.relativePath);
+    this.drafts.set(key, createMarkDraftWithChanges(baseline, changes, linesAfter));
+  }
+
+  private async reconcileDocumentState(document: vscode.TextDocument): Promise<void> {
+    const target = this.resolveDocument(document);
+    if (!target) {
+      return;
+    }
+    const key = document.uri.toString();
     await this.store.ensureFolderLoaded(target.folder);
-    let removedCount = 0;
-    const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) => {
-      const updated = applyTextChangesToMarks(current, changes, linesAfter);
-      removedCount = current.length - updated.length;
-      return updated;
-    });
-    if (status === 'written' && removedCount > 0) {
-      this.output.appendLine(
-        `[review] Removed ${removedCount} mark(s) from ${target.relativePath} because marked content changed.`,
-      );
+    if (document.isDirty) {
+      if (!this.drafts.has(key)) {
+        this.drafts.set(key, createMarkDraft(this.store.getMarks(target.folder, target.relativePath)));
+      }
+      return;
     }
-    if (status !== 'failed') {
-      this.renderVisibleEditors();
+    const sourceText = await this.readSourceFileText(document);
+    if (sourceText === undefined) {
+      return;
     }
+    const state = resolveDocumentState(document.isDirty, document.getText(), sourceText);
+    if (state === 'clean') {
+      this.drafts.delete(key);
+      return;
+    }
+    if (!this.drafts.has(key)) {
+      this.drafts.set(key, createMarkDraft(this.store.getMarks(target.folder, target.relativePath)));
+    }
+  }
+
+  private async isDocumentInCleanState(document: vscode.TextDocument): Promise<boolean> {
+    if (document.isDirty) {
+      return false;
+    }
+    const sourceText = await this.readSourceFileText(document);
+    if (sourceText === undefined) {
+      return false;
+    }
+    return resolveDocumentState(document.isDirty, document.getText(), sourceText) === 'clean';
+  }
+
+  private async readSourceFileText(document: vscode.TextDocument): Promise<string | undefined> {
+    try {
+      const bytes = await vscode.workspace.fs.readFile(document.uri);
+      return new TextDecoder('utf-8').decode(bytes);
+    } catch (error) {
+      if (!isFileNotFound(error)) {
+        this.logError('read source file', error);
+      }
+      return undefined;
+    }
+  }
+
+  private getDraft(document: vscode.TextDocument, target: DocumentTarget): MarkDraft {
+    const key = document.uri.toString();
+    const existing = this.drafts.get(key);
+    if (existing) {
+      return existing;
+    }
+    const created = createMarkDraft(this.store.getMarks(target.folder, target.relativePath));
+    this.drafts.set(key, created);
+    return created;
   }
 
   private async validateDocument(document: vscode.TextDocument): Promise<void> {
@@ -247,6 +369,9 @@ export class ReviewMarkerController implements vscode.Disposable {
     }
     const lines = getDocumentLines(document);
     await this.store.ensureFolderLoaded(target.folder);
+    if (!(await this.isDocumentInCleanState(document))) {
+      return;
+    }
     let removedCount = 0;
     const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) => {
       const valid = validateMarksAgainstLines(current, lines);
@@ -321,7 +446,10 @@ export class ReviewMarkerController implements vscode.Disposable {
       return;
     }
 
-    const storedMarks = this.store.getMarks(target.folder, target.relativePath);
+    // Clean documents display the persisted marks; dirty documents display the
+    // in-memory mark draft for this editor process.
+    const draft = this.drafts.get(document.uri.toString());
+    const storedMarks = draft ? draft.marks : this.store.getMarks(target.folder, target.relativePath);
     if (storedMarks.length === 0) {
       editor.setDecorations(this.reviewedDecoration, []);
       editor.setDecorations(this.questionDecoration, []);
