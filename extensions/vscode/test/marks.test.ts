@@ -364,6 +364,15 @@ describe('validateMarksAgainstLines', () => {
     changed[9] = 'bottom changed';
     expect(validateMarksAgainstLines(marks, changed)).toEqual(marks);
   });
+
+  it('keeps only the marks that match the buffer lines when other marks are stale', () => {
+    const reviewed = applyMarkState([], LINES, 1, 2, 'reviewed', context());
+    const question = applyMarkState(reviewed, LINES, 5, 6, 'question', context(10));
+    const changed = [...LINES];
+    changed[6] = 'modified';
+
+    expect(validateMarksAgainstLines(question, changed)).toEqual([reviewed[0]]);
+  });
 });
 
 describe('marksEqual', () => {

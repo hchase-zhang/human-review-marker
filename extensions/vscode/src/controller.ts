@@ -320,15 +320,20 @@ export class ReviewMarkerController implements vscode.Disposable {
       return;
     }
 
-    const marks = this.store.getMarks(target.folder, target.relativePath);
+    const storedMarks = this.store.getMarks(target.folder, target.relativePath);
+    if (storedMarks.length === 0) {
+      editor.setDecorations(this.reviewedDecoration, []);
+      editor.setDecorations(this.questionDecoration, []);
+      return;
+    }
+
+    // Render only marks whose recorded hash still matches the current buffer
+    // lines, so stale data is never painted onto unrelated code.
+    const marks = validateMarksAgainstLines(storedMarks, getDocumentLines(document));
     const reviewedOptions: vscode.DecorationOptions[] = [];
     const questionOptions: vscode.DecorationOptions[] = [];
-    const lineCount = document.lineCount;
 
     for (const mark of marks) {
-      if (mark.startLine < 0 || mark.endLine < mark.startLine || mark.endLine >= lineCount) {
-        continue;
-      }
       const lastLine = document.lineAt(mark.endLine);
       const range = new vscode.Range(mark.startLine, 0, mark.endLine, lastLine.text.length);
       const hoverMessage = new vscode.MarkdownString(
