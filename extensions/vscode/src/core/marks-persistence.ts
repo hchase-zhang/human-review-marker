@@ -40,7 +40,6 @@ export class MarksFilePersistence {
   private readonly log: (message: string) => void;
   private readonly retryDelayMilliseconds: number;
   private data: MarksFile = createEmptyMarksFile();
-  private lastWrittenContent: string | undefined;
   private transactionQueue: Promise<void> = Promise.resolve();
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private tempFileCounter = 0;
@@ -88,11 +87,6 @@ export class MarksFilePersistence {
 
   listFilePaths(): string[] {
     return Object.keys(this.data.files);
-  }
-
-  /** Serialized content of the most recent successful write, for watcher dedup. */
-  getLastWrittenContent(): string | undefined {
-    return this.lastWrittenContent;
   }
 
   /**
@@ -186,7 +180,6 @@ export class MarksFilePersistence {
       return 'failed';
     }
     this.data = next;
-    this.lastWrittenContent = content;
     return 'written';
   }
 

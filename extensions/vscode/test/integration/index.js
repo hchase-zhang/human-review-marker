@@ -231,6 +231,14 @@ async function runTests() {
   await sleep(300);
   assert.deepEqual(await readFileMarks(), []);
   assert.equal(document.lineAt(3).text, 'const two = 2;');
+  await vscode.commands.executeCommand('redo');
+  await waitFor(() => document.isDirty, 'redo makes the document dirty again');
+  assert.equal(document.lineAt(3).text, 'const two = 22;');
+  assert.deepEqual(await readFileMarks(), []);
+  await document.save();
+  await sleep(300);
+  assert.deepEqual(await readFileMarks(), []);
+  assert.equal(document.lineAt(3).text, 'const two = 22;');
 
   // 6. Multiple dirty insertions above a mark shift it on save.
   selectLines(editor, 1, 2);
@@ -627,6 +635,35 @@ async function runTests() {
     async () => !(await readMarksFiles())['ide-delete.ts'],
     'marks entry removed after IDE delete',
   );
+
+  // 21. Clearing all marks while dirty only clears the draft; saving commits
+  //     the empty marks for that file.
+  const dirtyClearPath = path.join(root, 'dirty-clear.ts');
+  await fs.promises.writeFile(dirtyClearPath, 'const keep = 1;\nconst edit = 2;\n', 'utf8');
+  const dirtyClearDocument = await vscode.workspace.openTextDocument(dirtyClearPath);
+  const dirtyClearEditor = await vscode.window.showTextDocument(dirtyClearDocument);
+  selectLines(dirtyClearEditor, 0, 0);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  await waitFor(
+    async () => ((await readMarksFiles())['dirty-clear.ts']?.marks?.length ?? 0) === 1,
+    'dirty clear baseline mark saved',
+  );
+  const rawBeforeDirtyClear = await readMarksRaw();
+  await dirtyClearEditor.edit((builder) =>
+    builder.replace(dirtyClearDocument.lineAt(1).range, 'const edit = 22;'),
+  );
+  await waitFor(() => dirtyClearDocument.isDirty, 'dirty clear document is dirty');
+  assert.equal(await readMarksRaw(), rawBeforeDirtyClear);
+  await vscode.commands.executeCommand('reviewMarker.clearFileMarks');
+  await sleep(300);
+  assert.equal(await readMarksRaw(), rawBeforeDirtyClear);
+  await dirtyClearDocument.save();
+  await waitFor(
+    async () => !(await readMarksFiles())['dirty-clear.ts'],
+    'dirty clear file marks committed on save',
+  );
+  assert.equal(dirtyClearDocument.isDirty, false);
+  await vscode.commands.executeCommand('workbench.action.closeActiveEditor');
 
   assert.ok(reopenedEditor);
   assert.ok(reopenedAgainEditor);
