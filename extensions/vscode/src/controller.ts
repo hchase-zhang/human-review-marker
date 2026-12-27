@@ -14,6 +14,7 @@ import {
 import type { MarkDraft } from './core/draft';
 import { applyMarkState, clearMarksInRange, validateMarksAgainstLines } from './core/marks';
 import { mergeMarksOnSave } from './core/save-merge';
+import { isMarksStoragePath, shouldPruneStaleMarks } from './core/source-cleanup';
 import { selectionToLineRange } from './core/selection';
 import { MARKS_FILE_RELATIVE_PATH } from './core/types';
 import type { MarkState } from './core/types';
@@ -36,7 +37,8 @@ interface DocumentTarget {
 }
 
 interface FolderWatcher {
-  watcher: vscode.FileSystemWatcher;
+  marksWatcher: vscode.FileSystemWatcher;
+  sourceWatcher: vscode.FileSystemWatcher;
   subscriptions: vscode.Disposable[];
 }
 
@@ -196,7 +198,8 @@ export class ReviewMarkerController implements vscode.Disposable {
       this.clearPendingSave(documentKey);
     }
     for (const watcherEntry of this.folderWatchers.values()) {
-      watcherEntry.watcher.dispose();
+      watcherEntry.marksWatcher.dispose();
+      watcherEntry.sourceWatcher.dispose();
       for (const subscription of watcherEntry.subscriptions) {
         subscription.dispose();
       }
@@ -220,7 +223,13 @@ export class ReviewMarkerController implements vscode.Disposable {
         }
         void this.runSafely('focus refresh', async () => {
           const folders = vscode.workspace.workspaceFolders ?? [];
-          await Promise.all(folders.map((folder) => this.store.reloadFolder(folder)));
+          for (const folder of folders) {
+            await this.store.reloadFolder(folder);
+            for (const relativePath of this.store.getTrackedFilePaths(folder)) {
+              const uri = vscode.Uri.joinPath(folder.uri, ...relativePath.split('/'));
+              await this.pruneStaleMarksForSource(folder, relativePath, uri);
+            }
+          }
           this.renderVisibleEditors();
         });
       }),
@@ -296,21 +305,38 @@ export class ReviewMarkerController implements vscode.Disposable {
     if (this.folderWatchers.has(key)) {
       return;
     }
-    const watcher = vscode.workspace.createFileSystemWatcher(
+    const marksWatcher = vscode.workspace.createFileSystemWatcher(
       new vscode.RelativePattern(folder, MARKS_FILE_RELATIVE_PATH),
     );
-    const reload = () => {
+    const reloadMarks = () => {
       void this.runSafely('external marks change', async () => {
         await this.store.reloadFolder(folder);
         this.renderVisibleEditors();
       });
     };
+    const sourceWatcher = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(folder, '**/*'),
+    );
+    const handleSourceChange = (uri: vscode.Uri) => {
+      void this.runSafely('external source change', async () => {
+        const relativePath = workspaceRelativePath(folder, uri);
+        if (!relativePath || isMarksStoragePath(relativePath)) {
+          return;
+        }
+        if (this.store.getMarks(folder, relativePath).length === 0) {
+          return;
+        }
+        await this.pruneStaleMarksForSource(folder, relativePath, uri);
+        this.renderVisibleEditors();
+      });
+    };
     const subscriptions = [
-      watcher.onDidCreate(reload),
-      watcher.onDidChange(reload),
-      watcher.onDidDelete(reload),
+      marksWatcher.onDidCreate(reloadMarks),
+      marksWatcher.onDidChange(reloadMarks),
+      marksWatcher.onDidDelete(reloadMarks),
+      sourceWatcher.onDidChange(handleSourceChange),
     ];
-    this.folderWatchers.set(key, { watcher, subscriptions });
+    this.folderWatchers.set(key, { marksWatcher, sourceWatcher, subscriptions });
   }
 
   private removeFolderWatcher(folder: vscode.WorkspaceFolder): void {
@@ -320,9 +346,61 @@ export class ReviewMarkerController implements vscode.Disposable {
       return;
     }
     this.folderWatchers.delete(key);
-    watcherEntry.watcher.dispose();
+    watcherEntry.marksWatcher.dispose();
+    watcherEntry.sourceWatcher.dispose();
     for (const subscription of watcherEntry.subscriptions) {
       subscription.dispose();
+    }
+  }
+
+  private async pruneStaleMarksForSource(
+    folder: vscode.WorkspaceFolder,
+    relativePath: string,
+    uri: vscode.Uri,
+  ): Promise<void> {
+    if (isMarksStoragePath(relativePath)) {
+      return;
+    }
+    const documentKey = uri.toString();
+    if (this.pendingSaveDocuments.has(documentKey)) {
+      return;
+    }
+    if (this.store.getMarks(folder, relativePath).length === 0) {
+      return;
+    }
+    const sourceText = await this.readTextFromUri(uri);
+    if (sourceText === undefined) {
+      return;
+    }
+    // A save may have started while the source file was being read; the save
+    // commit owns validation of the freshly saved source lines.
+    if (this.pendingSaveDocuments.has(documentKey)) {
+      return;
+    }
+    const document = vscode.workspace.textDocuments.find(
+      (candidate) => candidate.uri.toString() === documentKey,
+    );
+    const shouldPrune = shouldPruneStaleMarks({
+      relativePath,
+      hasMarks: true,
+      document: document
+        ? { isDirty: document.isDirty, bufferText: document.getText(), sourceText }
+        : undefined,
+    });
+    if (!shouldPrune) {
+      return;
+    }
+    const sourceLines = splitSourceTextLines(sourceText);
+    let removedCount = 0;
+    const status = await this.store.updateFileMarks(folder, relativePath, (current) => {
+      const valid = validateMarksAgainstLines(current, sourceLines);
+      removedCount = current.length - valid.length;
+      return valid;
+    });
+    if (status === 'written' && removedCount > 0) {
+      this.output.appendLine(
+        `[review] Removed ${removedCount} mark(s) from ${relativePath} because the source file changed.`,
+      );
     }
   }
 
@@ -480,8 +558,12 @@ export class ReviewMarkerController implements vscode.Disposable {
   }
 
   private async readSourceFileText(document: vscode.TextDocument): Promise<string | undefined> {
+    return this.readTextFromUri(document.uri);
+  }
+
+  private async readTextFromUri(uri: vscode.Uri): Promise<string | undefined> {
     try {
-      const bytes = await vscode.workspace.fs.readFile(document.uri);
+      const bytes = await vscode.workspace.fs.readFile(uri);
       return new TextDecoder('utf-8').decode(bytes);
     } catch (error) {
       if (!isFileNotFound(error)) {

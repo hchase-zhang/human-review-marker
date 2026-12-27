@@ -86,6 +86,10 @@ export class MarksFilePersistence {
     return this.data;
   }
 
+  listFilePaths(): string[] {
+    return Object.keys(this.data.files);
+  }
+
   /** Serialized content of the most recent successful write, for watcher dedup. */
   getLastWrittenContent(): string | undefined {
     return this.lastWrittenContent;

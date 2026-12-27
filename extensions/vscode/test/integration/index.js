@@ -356,42 +356,121 @@ async function runTests() {
   marks = await waitMarks((value) => value.length === 0, 'mark removed after marked line changed on disk');
   assert.deepEqual(marks, []);
 
-  // 11. External insertion above a mark while closed: the mark must either be
-  //     removed or moved to still point at the exact recorded text (never a
-  //     silent mismatch).
+  // 11. External insertion above a mark while closed: the mark is removed
+  //     without guessing a new line number.
   selectLines(reopenedEditor, 1, 1);
   await vscode.commands.executeCommand('reviewMarker.markReviewed');
-  const persisted = await waitMarks(
+  await waitMarks(
     (value) => value.length === 1 && value[0].startLine === 1 && value[0].endLine === 1,
     'mark line 1 saved before external insertion test',
   );
-  const expectedHash = persisted[0].textHash;
   await vscode.commands.executeCommand('workbench.action.files.saveAll');
   await vscode.commands.executeCommand('workbench.action.closeAllEditors');
   const diskTextBeforeInsert = await fs.promises.readFile(samplePath, 'utf8');
   await fs.promises.writeFile(samplePath, `// another external top line\n${diskTextBeforeInsert}`, 'utf8');
   const reopenedAgain = await vscode.workspace.openTextDocument(samplePath);
   const reopenedAgainEditor = await vscode.window.showTextDocument(reopenedAgain);
-  const finalMarks = await waitFor(
-    async () => {
-      const value = await readFileMarks();
-      if (value.length === 0) {
-        return { kind: 'removed' };
-      }
-      if (value.length === 1 && value[0].startLine === 2 && value[0].endLine === 2) {
-        return { kind: 'shifted', mark: value[0] };
-      }
-      return undefined;
-    },
-    'mark removed or shifted honestly after external insertion above',
+  await waitMarks((value) => value.length === 0, 'mark removed after external insertion above');
+  assert.equal(reopenedAgain.lineAt(2).text, '// delete sync test');
+
+  // 12. An external rewrite of a marked line in an open clean document removes
+  //     the stale mark automatically.
+  const markedLineIndex = reopenedAgain
+    .getText()
+    .split('\n')
+    .indexOf('const one = 1;');
+  assert.ok(markedLineIndex >= 0, 'expected the one line in the reopened document');
+  selectLines(reopenedAgainEditor, markedLineIndex, markedLineIndex);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  await waitMarks(
+    (value) =>
+      value.length === 1 &&
+      value[0].startLine === markedLineIndex &&
+      value[0].endLine === markedLineIndex,
+    'mark saved before external source rewrite',
   );
-  if (finalMarks.kind === 'shifted') {
-    assert.equal(finalMarks.mark.textHash, expectedHash);
-    assert.equal(reopenedAgain.lineAt(2).text, '// A');
-    const crypto = require('node:crypto');
-    const actualHash = 'sha256:' + crypto.createHash('sha256').update(reopenedAgain.lineAt(2).text, 'utf8').digest('hex');
-    assert.equal(finalMarks.mark.textHash, actualHash);
-  }
+  const diskBeforeRewrite = await fs.promises.readFile(samplePath, 'utf8');
+  await fs.promises.writeFile(samplePath, diskBeforeRewrite.replace('const one = 1;', 'const one = 111;'), 'utf8');
+  await waitMarks((value) => value.length === 0, 'mark removed after open clean source rewrite');
+  await waitFor(
+    () => reopenedAgain.getText().includes('const one = 111;'),
+    'open document reloaded the external rewrite',
+  );
+
+  // 13. An external insertion above a mark in an open clean document removes the
+  //     mark instead of shifting it.
+  await waitFor(() => !reopenedAgain.isDirty, 'document clean before external insertion test');
+  const insertionLineIndex = reopenedAgain
+    .getText()
+    .split('\n')
+    .indexOf('const one = 111;');
+  assert.ok(insertionLineIndex >= 0, 'expected the rewritten line in the document');
+  selectLines(reopenedAgainEditor, insertionLineIndex, insertionLineIndex);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  await waitMarks(
+    (value) =>
+      value.length === 1 &&
+      value[0].startLine === insertionLineIndex &&
+      value[0].endLine === insertionLineIndex,
+    'mark saved before external insertion in open document',
+  );
+  const diskBeforeOpenInsert = await fs.promises.readFile(samplePath, 'utf8');
+  await fs.promises.writeFile(
+    samplePath,
+    `// external insert before marked\n${diskBeforeOpenInsert}`,
+    'utf8',
+  );
+  await waitMarks((value) => value.length === 0, 'mark removed after external insertion above');
+  await waitFor(
+    () => reopenedAgain.getText().startsWith('// external insert before marked\n'),
+    'open document reloaded the external insertion',
+  );
+
+  // 14. A dirty open document freezes stale-mark pruning until it returns to a
+  //     clean state.
+  await waitFor(() => !reopenedAgain.isDirty, 'document clean before dirty freeze test');
+  const frozenLineIndex = reopenedAgain
+    .getText()
+    .split('\n')
+    .indexOf('const one = 111;');
+  assert.ok(frozenLineIndex >= 0, 'expected the marked line for dirty freeze test');
+  selectLines(reopenedAgainEditor, frozenLineIndex, frozenLineIndex);
+  await vscode.commands.executeCommand('reviewMarker.markReviewed');
+  await waitMarks(
+    (value) =>
+      value.length === 1 &&
+      value[0].startLine === frozenLineIndex &&
+      value[0].endLine === frozenLineIndex,
+    'mark saved before dirty freeze test',
+  );
+  const rawBeforeDirtyFreeze = await readMarksRaw();
+  await reopenedAgainEditor.edit((builder) =>
+    builder.replace(reopenedAgain.lineAt(0).range, '// dirty local change'),
+  );
+  await waitFor(() => reopenedAgain.isDirty, 'document is dirty before external source edit');
+  const diskBeforeDirtyExternal = await fs.promises.readFile(samplePath, 'utf8');
+  await fs.promises.writeFile(
+    samplePath,
+    diskBeforeDirtyExternal.replace('const one = 111;', 'const one = 222;'),
+    'utf8',
+  );
+  await sleep(600);
+  assert.equal(await readMarksRaw(), rawBeforeDirtyFreeze);
+  await vscode.commands.executeCommand('workbench.action.files.revert');
+  await waitFor(() => !reopenedAgain.isDirty, 'revert returns the document to clean state');
+  await waitMarks(
+    (value) => value.length === 0,
+    'frozen mark pruned after returning to clean state',
+  );
+
+  // 15. Source edits to files without marks leave marks.json untouched.
+  const unmarkedSourcePath = path.join(root, 'unmarked.ts');
+  await fs.promises.writeFile(unmarkedSourcePath, 'const value = 1;\n', 'utf8');
+  const rawBeforeUnmarkedEdit = await readMarksRaw();
+  await fs.promises.writeFile(unmarkedSourcePath, 'const value = 2;\n', 'utf8');
+  await sleep(500);
+  assert.equal(await readMarksRaw(), rawBeforeUnmarkedEdit);
+
   assert.ok(reopenedEditor);
   assert.ok(reopenedAgainEditor);
 }

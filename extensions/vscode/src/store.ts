@@ -62,6 +62,14 @@ export class MarkStore implements vscode.Disposable {
     return entry.persistence.getMarksForFile(relativePath);
   }
 
+  getTrackedFilePaths(folder: vscode.WorkspaceFolder): readonly string[] {
+    const entry = this.findLoadedEntry(folder);
+    if (!entry) {
+      return [];
+    }
+    return entry.persistence.listFilePaths();
+  }
+
   /**
    * Re-reads the folder's marks file from disk into the cache. Returns true
    * when the cached marks changed; missing files clear the cache, while
