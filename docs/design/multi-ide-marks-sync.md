@@ -11,10 +11,10 @@
   - **Clean state**: the buffer matches the source file and has no unsaved modifications (`!document.isDirty`, and the contents match after stripping the BOM and normalizing line endings). The screen displays marks from `marks.json`.
   - **Dirty state**: the buffer differs from the source file and has unsaved modifications. `marks.json` remains unchanged; an in-memory mark draft is maintained only in the current IDE process memory, and the screen displays according to that in-memory mark draft.
 - **In-memory mark draft lifecycle**:
-  - Creation: when a source file transitions from the clean state to the dirty state, take the marks for that source file from the latest `marks.json` at that moment as the baseline, apply the current text change to generate the in-memory mark draft, and record the set of mark ids at the baseline (`baseIds`).
+  - Creation: when a source file transitions from the clean state to the dirty state, take the marks for that source file from the latest `marks.json` at that moment as the baseline, apply the current text change to generate the in-memory mark draft, and record the set of mark ids at the baseline (`baseIds`). When the document is already dirty but this process has no in-memory mark draft yet (for example IDE hot-exit restore before extension activation, extension-host restart restoring a dirty document, or unsaved edits made before listeners were registered), take the marks for that file from the latest persisted `marks.json` as the baseline (`baseIds` are those ids, `localIds` is empty), compute the line-level difference between the persisted source file lines and the current buffer lines, and pass those text changes to `applyTextChangesToMarks`; never use unshifted coordinates directly. If that document also has an unsettled pending commit retry, continue from that pending draft instead.
   - Update: every text change in the dirty state (typing, paste, delete, Ctrl+Z, Redo, etc.) updates the in-memory mark draft with `applyTextChangesToMarks`, and records the set of locally created mark ids during this dirty period (`localIds`).
-  - Destruction: when any of the following occurs, immediately discard the in-memory mark draft and switch the screen back to the latest `marks.json`: ① the buffer returns to be fully consistent with the current source file (undo/redo, Revert, external reload); ② the save commit completes; ③ the source file tab is closed.
-  - Closing without saving, Revert, choosing "Discard" in a conflict dialog, or an IDE crash loses the in-memory mark draft directly; the source file and `marks.json` are not affected in any way.
+  - Destruction: when any of the following occurs, immediately discard the in-memory mark draft and switch the screen back to the latest `marks.json`: ① the buffer returns to be fully consistent with the current source file without saving (undo/redo, Revert/Discard, external reload); ② the save commit completes; ③ the source file tab is closed (except an IDE rename, see §2.7). During the brief save handoff window between the normal save dirty-flag flip (`setDirty(false)`) and the `onDidSaveTextDocument` commit settling, the screen already displays according to `marks.json` while the draft is retained only as the commit input; if input resumes during that window, the same draft continues to be updated and this commit is skipped until the next save.
+  - Closing without saving, Revert, choosing "Discard" in a conflict dialog, or an IDE crash loses the in-memory mark draft directly; the source file and `marks.json` are not affected in any way. Renaming a file or directory inside the IDE is not a close-and-discard: the old document's close event from that rename must not destroy its draft, which migrates to the new URI together with `baseIds`, `localIds`, and shifted line numbers.
 
 ## 2. Rules for each operation
 
@@ -34,10 +34,14 @@
 
 Commit only on `onDidSaveTextDocument` when, after saving, `document.isDirty === false` (the source file has returned to the clean state) and the document has an in-memory mark draft; if input continues during saving (`isDirty` is still true, still in the dirty state), skip this commit, keep the in-memory mark draft, and wait for the next save. When there is no in-memory mark draft, do not rewrite `marks.json`.
 
+**Persisted id convention**: an uncropped original mark keeps its id; any surviving piece produced by a partial clear or partial state change gets a fresh id. After another IDE partially crops a mark, the original id no longer exists in the latest `marks.json`, so this side's stale draft block does not survive via rule 1; the surviving pieces are treated as other-IDE additions under rule 2 (their line numbers are kept and validated against the saved source lines, and dropped by honest-color rules if local insertions washed out their text). This makes both "other-IDE clears/state changes are not overwritten by the old draft" and "local shifts for blocks untouched by other IDEs still apply via rule 1" hold at the same time.
+
 Before writing `marks.json`, re-read the latest content of `marks.json` inside the write transaction, use the just-saved source file lines (the code lines after the source file was written to disk) for `textHash` validation, and finally keep the union of the following, normalized, sorted, and deduplicated:
 
 1. **Marks still alive in this IDE's in-memory mark draft**: the `id` is still in the latest `marks.json`, or the `id` belongs to this IDE's `localIds`; the line numbers are the shifted line numbers from the in-memory mark draft, kept only if hash validation passes.
 2. **Marks newly added by other IDEs**: entries in the latest `marks.json` whose `id` is in neither `baseIds` nor `localIds`; keep their line numbers, and keep them only if hash validation against the just-saved source file lines passes.
+
+`normalizeMarks` remains a deterministic pure function: it only sorts, crops overlapping ranges defensively, and recomputes hashes; it never generates random ids and does not guarantee ids stay unchanged when overlap normalization crops a mark. Inputs from `applyMarkState` / `clearMarksInRange` are already non-overlapping after `cropMarksAroundRange`, so the overlap branch is not triggered by normal commands; `normalizeMarks` only performs defensive trimming when `mergeMarksOnSave` combines local draft marks with other-IDE additions across sources (the earlier-starting mark wins and the later mark's overlapping head is trimmed while keeping its id and recomputing its hash). Residual boundary: with three or more IDEs repeatedly overlapping across saves, a mark trimmed by `normalizeMarks` that keeps its id could theoretically be overwritten again by a third side's draft still holding the old range for that id; that very low-probability multi-side overlap scenario is outside this fix's scope, but in every case the buffer/source `textHash` validation still prevents coloring lines whose text does not match.
 
 Effects:
 - Marks deleted by other IDEs do not come back;
@@ -47,6 +51,8 @@ Effects:
 - Any mark whose text has been washed out by changes is always dropped (honest colors take priority).
 
 After the commit completes, destroy the in-memory mark draft and switch the screen back to the updated `marks.json`.
+
+When the source file has been saved to the clean state but the `marks.json` write transaction fails, the draft moves to a pending-retry queue with automatic backoff retries (accelerated when the window regains focus or `marks.json` is successfully re-read after an external recovery), while the screen immediately renders the clean state from the persisted `marks.json`. While that pending entry exists, in-place stale-mark pruning for this file is frozen on this side (both clean validation and external-source watcher/focus stale-mark pruning), so old-position baseline marks are not deleted as stale before their shifted commit is retried; once a retry writes the merged result the freeze is lifted, and if the source file is deleted while pending the retry is dropped.
 
 ### 2.4 Multi-IDE sync (watching `marks.json`)
 
@@ -64,6 +70,7 @@ After the commit completes, destroy the in-memory mark draft and switch the scre
 - When the later-saving side saves, the IDE itself shows its native conflict dialog; the plugin does not intercept it:
   - **Overwrite**: triggers the save event and commits this side's in-memory mark draft per 2.3;
   - **Discard**: the IDE resets the buffer to the source file content, the source file enters the clean state, the in-memory mark draft is destroyed, and display switches to the latest `marks.json` (if a save event is still received afterward, there is no in-memory mark draft so `marks.json` is not rewritten);
+  - Implementation contract for conflict discard: a failed conflicting save does not emit `onDidSaveTextDocument`; the save-attempt marker is cleared immediately by the subsequent Revert/content-reset event or Undo/Redo event (with a timeout fallback reconcile), and must not remain after Discard returns to the clean state to block draft destruction. Drafts retained for `onDidSaveTextDocument` exist only within an active save handoff/commit window;
   - **Cancel / Compare**: do not write to disk; both sides' state remains unchanged.
 
 ### 2.6 External programs directly modifying source files (git, scripts, editors without the plugin)
@@ -75,7 +82,7 @@ After the commit completes, destroy the in-memory mark draft and switch the scre
 
 ### 2.7 Rename and delete
 
-- `onDidRenameFiles`: inside a write transaction, read the latest `marks.json` and migrate entries under the old path (including directory prefix) to the new path.
+- `onDidRenameFiles`: inside a write transaction, read the latest `marks.json` and migrate entries under the old path (including directory prefix) to the new path. Renaming or moving a file or directory inside the IDE also migrates in-memory mark drafts of affected dirty files in this process to the new path/URI, in addition to persisted `marks.json` entries; directory renames map nested entries by directory prefix boundaries.
 - `onDidDeleteFiles`: inside a write transaction, remove the entries for the corresponding paths.
 - External program deletion or rename: watch workspace file delete events, and at startup/window focus validate as a fallback whether the source file corresponding to each entry in `marks.json` still exists; remove entries for paths (including directory prefix) that no longer exist through a read-modify-write transaction. An external rename appears at the file system level as the old path disappearing; clean up old-path entries on that basis, do not guess old-to-new path correspondence, and do not migrate them to the new path.
 
@@ -85,3 +92,5 @@ After the commit completes, destroy the in-memory mark draft and switch the scre
 2. Unsaved modifications flow only within each IDE's in-memory mark draft; they are not written to disk and do not affect one another.
 3. When `marks.json` changes: the clean state follows the update, while the dirty state keeps its own in-memory mark draft.
 4. The save commit is the only exit for the in-memory mark draft to enter `marks.json`, and it must be merged via read-modify-write and validated before writing.
+5. The clean state never renders an in-memory mark draft: the display source is chosen by document state, not by whether a draft reference is temporarily retained during a save handoff.
+6. An abandoned or unsaved draft must never be written by a later unrelated save; only the draft belonging to the current dirty session may enter `marks.json` via a save commit.

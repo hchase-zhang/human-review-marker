@@ -27,6 +27,7 @@ Each persisted source file is either in a **clean state** (the buffer matches th
 - **Clean state**: the editor shows marks from the persisted `marks.json`. Marking and clearing commands write directly to `marks.json`.
 - **Dirty state**: the editor shows this IDE's **in-memory mark draft**. Edits and mark/clear commands only update the draft and do not write to `marks.json`, so other IDEs are unaffected. Saving the file merges the draft into the latest `marks.json` (re-reading it first and validating against the saved source lines) and then discards the draft.
 - Returning the buffer to match the persisted source file without saving (undo/redo, revert, or external reload) or closing the editor discards the draft; `marks.json` is not changed.
+- Unsaved changes in a file or directory renamed inside the IDE migrate together with this IDE's in-memory mark draft and are written to the new path on save; when a hot exit restores unsaved changes after an IDE restart, existing marks are aligned to the current buffer.
 
 ## How colors change when editing
 
@@ -38,7 +39,7 @@ Each persisted source file is either in a **clean state** (the buffer matches th
 ## External changes and multiple IDEs
 
 - **Another IDE saves `marks.json`**: clean files update immediately; dirty files keep their own in-memory mark draft until the next save or until the buffer returns to the clean state.
-- **Another IDE saves the same source file**: the IDE shows its own conflict prompt (not plugin behavior). Follow the prompt to overwrite (which commits this IDE's draft) or discard (which returns the buffer to the persisted source file and discards the draft).
+- **Another IDE saves the same source file**: the IDE shows its own conflict prompt (not plugin behavior). Follow the prompt to overwrite (which commits this IDE's draft) or discard (which returns the buffer to the persisted source file and discards the draft). After choosing discard, marks or clears made in this IDE's draft while unsaved are discarded as well; if writing the marks file temporarily fails on save, the extension retries the merge in the background, and the saved clean file keeps displaying the on-disk `marks.json` in the meantime.
 - **A tool outside the IDE edits the persisted source file**: marks in clean or unopened files are checked against the current source lines and stale marks are removed from `marks.json`; dirty files wait until they return to the clean state or are saved.
 - **A file or directory is deleted or renamed outside the IDE**: entries for the old path are removed from `marks.json`; an external rename does not move marks to the new path. Renaming or deleting inside the IDE still migrates marks on rename and removes them on delete.
 
