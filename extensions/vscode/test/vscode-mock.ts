@@ -80,9 +80,30 @@ export function emitSaveDocument(document: unknown): void {
   events.saveTextDocument.emit(document);
 }
 
+export function emitWillSaveDocument(document: unknown): void {
+  events.willSaveTextDocument.emit({ document });
+}
+
 export function emitChangeTextDocument(event: unknown): void {
   events.changeTextDocument.emit(event);
 }
+
+export function emitOpenTextDocument(document: unknown): void {
+  events.openTextDocument.emit(document);
+}
+
+export function emitCloseTextDocument(document: unknown): void {
+  events.closeTextDocument.emit(document);
+}
+
+export function emitRenameFiles(event: unknown): void {
+  events.renameFiles.emit(event);
+}
+
+export const TextDocumentChangeReason = {
+  Undo: 1,
+  Redo: 2,
+} as const;
 
 export class RelativePattern {
   constructor(
@@ -132,6 +153,10 @@ export const Uri = {
     return createFileUri(path.join(base.fsPath, ...segments));
   },
   file(fsPath: string) {
+    return createFileUri(fsPath);
+  },
+  parse(value: string) {
+    const fsPath = value.startsWith('file://') ? value.slice('file://'.length) : value;
     return createFileUri(fsPath);
   },
 };

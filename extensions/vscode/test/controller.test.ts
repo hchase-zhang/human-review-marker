@@ -1,6 +1,6 @@
 import * as path from 'node:path';
 import type * as vscode from 'vscode';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ReviewMarkerController } from '../src/controller';
 import { hashMarkedLines } from '../src/core/hash';
 import type { MarksTransactionStatus } from '../src/core/marks-persistence';
@@ -8,7 +8,9 @@ import type { Mark } from '../src/core/types';
 import type { MarkStore } from '../src/store';
 import {
   emitChangeTextDocument,
+  emitOpenTextDocument,
   emitSaveDocument,
+  emitWillSaveDocument,
   emitWindowState,
   resetVscodeMock,
   vscodeMockState,
@@ -23,6 +25,8 @@ class FakeStore {
   updateCalls = 0;
   nextUpdateStatus: MarksTransactionStatus = 'written';
   onReload: (() => void) | undefined;
+  updateGate: Promise<void> | undefined;
+  beforeMutate: (() => void) | undefined;
 
   async ensureFolderLoaded(): Promise<void> {}
 
@@ -51,9 +55,13 @@ class FakeStore {
   ): Promise<MarksTransactionStatus> {
     this.updateCalls += 1;
     this.calls.push(`update:${relativePath}`);
+    if (this.updateGate) {
+      await this.updateGate;
+    }
     if (this.nextUpdateStatus === 'failed') {
       return 'failed';
     }
+    this.beforeMutate?.();
     const next = mutate(this.marks.get(relativePath) ?? []);
     if (next.length === 0) {
       this.marks.delete(relativePath);
@@ -195,6 +203,91 @@ async function flushAsyncWork(): Promise<void> {
   }
 }
 
+function inspectController(controller: ReviewMarkerController) {
+  return controller as unknown as {
+    drafts: Map<string, { marks: readonly Mark[] }>;
+    documentStates: Map<string, string>;
+    pendingSaveAttempts: Map<string, unknown>;
+    committingDraftKeys: Set<string>;
+    pendingCommitDrafts: Map<
+      string,
+      {
+        key: string;
+        draft: { marks: readonly Mark[] };
+        retryCount: number;
+        target: { folder: unknown; relativePath: string };
+        retryTimer?: ReturnType<typeof setTimeout>;
+      }
+    >;
+  };
+}
+
+function emitBufferChange(
+  document: ReturnType<typeof createMutableDocument>,
+  nextLines: string[],
+  options: {
+    isDirty?: boolean;
+    reason?: number;
+    contentChanges?: unknown[];
+  } = {},
+): void {
+  document.setLines(nextLines);
+  if (options.isDirty !== undefined) {
+    document.isDirty = options.isDirty;
+  }
+  emitChangeTextDocument({
+    document,
+    contentChanges: options.contentChanges ?? [],
+    reason: options.reason,
+  });
+}
+
+function lineRange(startLine: number, endLine: number, text: string) {
+  return {
+    range: {
+      start: { line: startLine, character: 0 },
+      end: { line: endLine, character: 0 },
+    },
+    text,
+  };
+}
+
+function prepareWorkspaceDocument(
+  relativePath: string,
+  initialLines: string[],
+  isDirty: boolean,
+) {
+  const folder = createFolder();
+  const document = createMutableDocument(
+    createUri(path.join(ROOT, relativePath)),
+    initialLines,
+    isDirty,
+  );
+  const editor = createEditor(document);
+  vscodeMockState.workspaceFolders = [folder];
+  vscodeMockState.textDocuments = [document];
+  vscodeMockState.activeTextEditor = editor;
+  vscodeMockState.visibleTextEditors = [editor];
+  vscodeMockState.findWorkspaceFolder = (uri: { fsPath: string }) =>
+    uri.fsPath.startsWith(ROOT) ? folder : undefined;
+  return { folder, document, editor, key: `file://${path.join(ROOT, relativePath)}` };
+}
+
+function selectEditorLines(
+  editor: ReturnType<typeof createEditor>,
+  startLine: number,
+  endLine: number = startLine,
+): void {
+  editor.selection = {
+    start: { line: startLine, character: 0 },
+    end: { line: endLine, character: 1 },
+  };
+}
+
+function setDiskText(text: string): void {
+  vscodeMockState.readFile = async () => new TextEncoder().encode(text);
+}
+
 describe('ReviewMarkerController', () => {
   const controllers: ReviewMarkerController[] = [];
 
@@ -207,6 +300,7 @@ describe('ReviewMarkerController', () => {
       controller.dispose();
     }
     controllers.length = 0;
+    vi.useRealTimers();
   });
 
   function createController(store: FakeStore) {
@@ -296,6 +390,7 @@ describe('ReviewMarkerController', () => {
     vscodeMockState.workspaceFolders = [createFolder()];
     vscodeMockState.textDocuments = [document];
     vscodeMockState.activeTextEditor = editor;
+    vscodeMockState.visibleTextEditors = [editor];
     vscodeMockState.findWorkspaceFolder = (uri: { fsPath: string }) =>
       uri.fsPath.startsWith(ROOT) ? vscodeMockState.workspaceFolders[0] : undefined;
     vscodeMockState.readFile = async () => new TextEncoder().encode('alpha\nbeta');
@@ -310,11 +405,13 @@ describe('ReviewMarkerController', () => {
     const store = new FakeStore();
     const { document } = await prepareDirtyDraft(store);
 
+    emitWillSaveDocument(document);
     emitSaveDocument(document);
     await flushAsyncWork();
     expect(store.updateCalls).toBe(0);
 
     document.isDirty = false;
+    emitWillSaveDocument(document);
     emitSaveDocument(document);
     await flushAsyncWork();
 
@@ -324,26 +421,39 @@ describe('ReviewMarkerController', () => {
     ]);
   });
 
-  it('keeps the draft after a failed marks write and commits it on the next save', async () => {
+  it('keeps clean state on store marks after a failed commit and retries automatically', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const store = new FakeStore();
-    const { document, outputLines } = await prepareDirtyDraft(store);
+    const { controller, document, outputLines } = await prepareDirtyDraft(store);
 
     document.isDirty = false;
     store.nextUpdateStatus = 'failed';
+    emitWillSaveDocument(document);
     emitSaveDocument(document);
     await flushAsyncWork();
 
     expect(store.updateCalls).toBe(1);
     expect(store.marks.has('sample.ts')).toBe(false);
     expect(outputLines.join('\n')).toContain('Failed to commit mark draft');
+    expect(inspectController(controller).drafts.has('file://' + path.join(ROOT, 'sample.ts'))).toBe(
+      false,
+    );
+
+    const externalMark = createLineMark('external', 1, 1, ['alpha', 'beta'], 'question');
+    store.marks.set('sample.ts', [externalMark]);
+    emitOpenTextDocument(document);
+    await flushAsyncWork();
+    const editor = vscodeMockState.activeTextEditor;
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([]);
+    expect(decorationLineRanges(editor, 'question')).toEqual([{ startLine: 1, endLine: 1 }]);
 
     store.nextUpdateStatus = 'written';
-    emitSaveDocument(document);
+    await vi.advanceTimersByTimeAsync(2_100);
     await flushAsyncWork();
 
-    expect(store.updateCalls).toBe(2);
     expect(store.marks.get('sample.ts')).toEqual([
       expect.objectContaining({ startLine: 0, endLine: 0, state: 'reviewed' }),
+      expect.objectContaining({ id: 'external', startLine: 1, endLine: 1, state: 'question' }),
     ]);
   });
 
@@ -487,5 +597,783 @@ describe('ReviewMarkerController', () => {
 
     expect(decorationLineRanges(editor, 'reviewed')).toEqual([{ startLine: 3, endLine: 3 }]);
     expect(decorationLineRanges(editor, 'question')).toEqual([{ startLine: 0, endLine: 0 }]);
+  });
+
+  it('clears the draft and renders store marks when a commit fails while a clean reconcile is still pending', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', ''];
+    const { document, editor, key } = prepareWorkspaceDocument('gap1.ts', sourceLines, true);
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+    selectEditorLines(editor, 0);
+    await controller.markState('reviewed');
+    expect(inspectController(controller).drafts.has(key)).toBe(true);
+
+    let readCalls = 0;
+    let releaseFirstRead: (() => void) | undefined;
+    const firstReadGate = new Promise<void>((resolve) => {
+      releaseFirstRead = resolve;
+    });
+    vscodeMockState.readFile = async () => {
+      readCalls += 1;
+      if (readCalls === 1) {
+        await firstReadGate;
+      }
+      return new TextEncoder().encode(sourceLines.join('\n'));
+    };
+
+    document.isDirty = false;
+    emitWillSaveDocument(document);
+    emitChangeTextDocument({ document, contentChanges: [] });
+    await flushAsyncWork();
+    expect(readCalls).toBe(1);
+
+    store.nextUpdateStatus = 'failed';
+    emitSaveDocument(document);
+    await flushAsyncWork();
+
+    expect(inspectController(controller).drafts.has(key)).toBe(false);
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([]);
+    expect(store.marks.has('gap1.ts')).toBe(false);
+
+    releaseFirstRead?.();
+    await flushAsyncWork();
+    expect(inspectController(controller).drafts.has(key)).toBe(false);
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([]);
+  });
+
+  it('freezes in-place pruning while a failed commit awaits retry and merges it on retry', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', ''];
+    const baselineMark = createLineMark('m1', 0, 0, sourceLines);
+    store.marks.set('gap2.ts', [baselineMark]);
+    store.trackedPaths.add('gap2.ts');
+    const { folder, document, editor, key } = prepareWorkspaceDocument('gap2.ts', sourceLines, false);
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+    await controller.initialize();
+    expect(inspectController(controller).drafts.has(key)).toBe(false);
+
+    const shiftedLines = ['// top', ...sourceLines];
+    emitBufferChange(document, shiftedLines, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// top\n')],
+    });
+    await flushAsyncWork();
+    selectEditorLines(editor, 0);
+    await controller.markState('question');
+    expect(store.updateCalls).toBe(0);
+
+    const savedText = shiftedLines.join('\n');
+    setDiskText(savedText);
+    document.isDirty = false;
+    store.nextUpdateStatus = 'failed';
+    emitWillSaveDocument(document);
+    emitSaveDocument(document);
+    await flushAsyncWork();
+
+    expect(store.updateCalls).toBe(1);
+    expect(store.marks.get('gap2.ts')).toEqual([baselineMark]);
+    expect(inspectController(controller).drafts.has(key)).toBe(false);
+
+    store.nextUpdateStatus = 'written';
+    await vi.advanceTimersByTimeAsync(60);
+    await flushAsyncWork();
+    expect(store.updateCalls).toBe(1);
+    expect(store.marks.get('gap2.ts')).toEqual([baselineMark]);
+
+    await (
+      controller as unknown as {
+        pruneStaleMarksForSource(
+          folder: unknown,
+          relativePath: string,
+          uri: unknown,
+        ): Promise<void>;
+      }
+    ).pruneStaleMarksForSource(folder, 'gap2.ts', createUri(path.join(ROOT, 'gap2.ts')));
+    expect(store.updateCalls).toBe(1);
+    expect(store.marks.get('gap2.ts')).toEqual([baselineMark]);
+
+    emitWindowState(true);
+    await flushAsyncWork();
+    expect(store.updateCalls).toBe(1);
+    expect(store.marks.get('gap2.ts')).toEqual([baselineMark]);
+
+    await vi.advanceTimersByTimeAsync(0);
+    await flushAsyncWork();
+
+    const mergedMarks = store.marks.get('gap2.ts') ?? [];
+    expect(mergedMarks.map((mark) => [mark.startLine, mark.endLine, mark.state])).toEqual([
+      [0, 0, 'question'],
+      [1, 1, 'reviewed'],
+    ]);
+    expect(mergedMarks.find((mark) => mark.state === 'reviewed')?.id).toBe('m1');
+    expect(mergedMarks.find((mark) => mark.state === 'reviewed')?.textHash).toBe(
+      baselineMark.textHash,
+    );
+  });
+
+  it('keeps the shifted draft when input resumes between setDirty(false) and onDidSave', async () => {
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', 'gamma', ''];
+    const baselineMark = createLineMark('m1', 0, 0, sourceLines);
+    store.marks.set('gap3.ts', [baselineMark]);
+    const { document, editor, key } = prepareWorkspaceDocument('gap3.ts', sourceLines, false);
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+    await controller.initialize();
+
+    const firstDirtyLines = ['// top', ...sourceLines];
+    emitBufferChange(document, firstDirtyLines, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// top\n')],
+    });
+    await flushAsyncWork();
+    selectEditorLines(editor, 3);
+    await controller.markState('question');
+
+    const firstSavedText = firstDirtyLines.join('\n');
+    setDiskText(firstSavedText);
+    document.isDirty = false;
+    emitWillSaveDocument(document);
+    emitChangeTextDocument({ document, contentChanges: [] });
+    await flushAsyncWork();
+
+    expect(inspectController(controller).documentStates.get(key)).toBe('clean');
+    expect(inspectController(controller).drafts.has(key)).toBe(true);
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([]);
+    expect(decorationLineRanges(editor, 'question')).toEqual([]);
+
+    const secondDirtyLines = ['// second', ...firstDirtyLines];
+    emitBufferChange(document, secondDirtyLines, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// second\n')],
+    });
+    await flushAsyncWork();
+
+    expect(inspectController(controller).documentStates.get(key)).toBe('dirty');
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([{ startLine: 2, endLine: 2 }]);
+    expect(decorationLineRanges(editor, 'question')).toEqual([{ startLine: 4, endLine: 4 }]);
+
+    emitSaveDocument(document);
+    await flushAsyncWork();
+    expect(store.updateCalls).toBe(0);
+    expect(inspectController(controller).drafts.has(key)).toBe(true);
+
+    const secondSavedText = secondDirtyLines.join('\n');
+    setDiskText(secondSavedText);
+    document.isDirty = false;
+    emitWillSaveDocument(document);
+    emitSaveDocument(document);
+    await flushAsyncWork();
+
+    expect(store.updateCalls).toBe(1);
+    const merged = store.marks.get('gap3.ts') ?? [];
+    expect(merged.map((mark) => [mark.startLine, mark.endLine, mark.state])).toEqual([
+      [2, 2, 'reviewed'],
+      [4, 4, 'question'],
+    ]);
+    expect(merged[0]?.id).toBe('m1');
+    expect(merged[0]?.textHash).toBe(baselineMark.textHash);
+  });
+
+  it('skips clean validation when the document becomes dirty or a save is pending before the timer fires', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', ''];
+    const staleMark: Mark = {
+      id: 'stale',
+      startLine: 0,
+      endLine: 0,
+      state: 'reviewed',
+      textHash: hashMarkedLines(['different'], 0, 0),
+      markedAt: '2026-12-27T10:00:00.000Z',
+    };
+    store.marks.set('gap4.ts', [staleMark]);
+    const { document } = prepareWorkspaceDocument('gap4.ts', sourceLines, false);
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+
+    emitOpenTextDocument(document);
+    await flushAsyncWork();
+    document.isDirty = true;
+    emitWillSaveDocument(document);
+    await vi.advanceTimersByTimeAsync(60);
+    await flushAsyncWork();
+    expect(store.updateCalls).toBe(0);
+    expect(store.marks.get('gap4.ts')).toEqual([staleMark]);
+
+    emitOpenTextDocument(document);
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(60);
+    await flushAsyncWork();
+    expect(store.updateCalls).toBe(0);
+    expect(store.marks.get('gap4.ts')).toEqual([staleMark]);
+    expect(inspectController(controller).drafts.has('file://' + path.join(ROOT, 'gap4.ts'))).toBe(
+      true,
+    );
+  });
+
+  it('rechecks the document inside the clean validation transaction before removing marks', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', ''];
+    const staleMark: Mark = {
+      id: 'stale',
+      startLine: 0,
+      endLine: 0,
+      state: 'reviewed',
+      textHash: hashMarkedLines(['different'], 0, 0),
+      markedAt: '2026-12-27T10:00:00.000Z',
+    };
+    store.marks.set('gap4b.ts', [staleMark]);
+    const { document } = prepareWorkspaceDocument('gap4b.ts', sourceLines, false);
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+    store.beforeMutate = () => {
+      document.isDirty = true;
+    };
+
+    emitOpenTextDocument(document);
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(60);
+    await flushAsyncWork();
+
+    expect(store.updateCalls).toBe(1);
+    expect(store.marks.get('gap4b.ts')).toEqual([staleMark]);
+    expect(inspectController(controller).documentStates.size).toBeGreaterThan(0);
+  });
+
+  it('drops the abandoned draft on Revert and never writes it on later saves', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', 'gamma', 'delta', ''];
+    const baselineMark = createLineMark('m1', 1, 1, sourceLines);
+    store.marks.set('discard.ts', [baselineMark]);
+    const { document, editor, key } = prepareWorkspaceDocument('discard.ts', sourceLines, false);
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+    emitOpenTextDocument(document);
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(60);
+    await flushAsyncWork();
+    store.updateCalls = 0;
+
+    const dirtyLines = [...sourceLines];
+    dirtyLines[3] = 'delta local dirty';
+    emitBufferChange(document, dirtyLines, {
+      isDirty: true,
+      contentChanges: [
+        {
+          range: { start: { line: 3, character: 0 }, end: { line: 3, character: 5 } },
+          text: 'delta local dirty',
+        },
+      ],
+    });
+    await flushAsyncWork();
+    selectEditorLines(editor, 0);
+    await controller.markState('question');
+    expect(store.marks.get('discard.ts')).toEqual([baselineMark]);
+    expect(store.updateCalls).toBe(0);
+
+    emitWillSaveDocument(document);
+    await flushAsyncWork();
+    expect(inspectController(controller).pendingSaveAttempts.has(key)).toBe(true);
+    expect(inspectController(controller).drafts.has(key)).toBe(true);
+
+    emitBufferChange(document, sourceLines, {
+      isDirty: false,
+      contentChanges: [
+        {
+          range: { start: { line: 3, character: 0 }, end: { line: 3, character: 17 } },
+          text: 'delta',
+        },
+      ],
+    });
+    await flushAsyncWork();
+
+    expect(inspectController(controller).pendingSaveAttempts.has(key)).toBe(false);
+    expect(inspectController(controller).drafts.has(key)).toBe(false);
+    expect(inspectController(controller).documentStates.get(key)).toBe('clean');
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([{ startLine: 1, endLine: 1 }]);
+    expect(decorationLineRanges(editor, 'question')).toEqual([]);
+    expect(store.marks.get('discard.ts')).toEqual([baselineMark]);
+
+    const unrelatedLines = [...sourceLines];
+    unrelatedLines[3] = 'delta unrelated';
+    emitBufferChange(document, unrelatedLines, {
+      isDirty: true,
+      contentChanges: [
+        {
+          range: { start: { line: 3, character: 0 }, end: { line: 3, character: 5 } },
+          text: 'delta unrelated',
+        },
+      ],
+    });
+    await flushAsyncWork();
+    const savedText = unrelatedLines.join('\n');
+    setDiskText(savedText);
+    document.isDirty = false;
+    emitWillSaveDocument(document);
+    emitSaveDocument(document);
+    await flushAsyncWork();
+
+    expect(store.marks.get('discard.ts')).toEqual([
+      expect.objectContaining({ id: 'm1', startLine: 1, endLine: 1, state: 'reviewed' }),
+    ]);
+
+    await vi.advanceTimersByTimeAsync(6_000);
+    await flushAsyncWork();
+    expect(store.marks.get('discard.ts')).toEqual([
+      expect.objectContaining({ id: 'm1', startLine: 1, endLine: 1, state: 'reviewed' }),
+    ]);
+
+    const externalMark = createLineMark('external', 2, 2, unrelatedLines, 'question');
+    store.marks.set('discard.ts', [externalMark]);
+    emitOpenTextDocument(document);
+    await flushAsyncWork();
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([]);
+    expect(decorationLineRanges(editor, 'question')).toEqual([{ startLine: 2, endLine: 2 }]);
+  });
+
+  it('retries a failed commit immediately when the window regains focus', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', ''];
+    const { document, editor } = prepareWorkspaceDocument('focus.ts', sourceLines, true);
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+    selectEditorLines(editor, 0);
+    await controller.markState('reviewed');
+
+    document.isDirty = false;
+    store.nextUpdateStatus = 'failed';
+    emitWillSaveDocument(document);
+    emitSaveDocument(document);
+    await flushAsyncWork();
+    expect(store.marks.has('focus.ts')).toBe(false);
+
+    store.nextUpdateStatus = 'written';
+    emitWindowState(true);
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(0);
+    await flushAsyncWork();
+
+    expect(store.marks.get('focus.ts')).toEqual([
+      expect.objectContaining({ startLine: 0, endLine: 0, state: 'reviewed' }),
+    ]);
+  });
+
+  it('inherits a failed commit draft on the next edit and cancels the old retry', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', ''];
+    const { document, editor, key } = prepareWorkspaceDocument('inherit.ts', sourceLines, true);
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+    selectEditorLines(editor, 0);
+    await controller.markState('question');
+
+    document.isDirty = false;
+    store.nextUpdateStatus = 'failed';
+    emitWillSaveDocument(document);
+    emitSaveDocument(document);
+    await flushAsyncWork();
+    expect(inspectController(controller).pendingCommitDrafts.has(key)).toBe(true);
+    expect(inspectController(controller).drafts.has(key)).toBe(false);
+
+    const nextLines = ['// newer', ...sourceLines];
+    emitBufferChange(document, nextLines, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// newer\n')],
+    });
+    await flushAsyncWork();
+    expect(decorationLineRanges(editor, 'question')).toEqual([{ startLine: 1, endLine: 1 }]);
+
+    selectEditorLines(editor, 0);
+    await controller.markState('reviewed');
+
+    setDiskText(nextLines.join('\n'));
+    document.isDirty = false;
+    store.nextUpdateStatus = 'written';
+    emitWillSaveDocument(document);
+    emitSaveDocument(document);
+    await flushAsyncWork();
+
+    const merged = store.marks.get('inherit.ts') ?? [];
+    expect(merged.map((mark) => [mark.startLine, mark.endLine, mark.state])).toEqual([
+      [0, 0, 'reviewed'],
+      [1, 1, 'question'],
+    ]);
+    expect(inspectController(controller).pendingCommitDrafts.has(key)).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(3_000);
+    await flushAsyncWork();
+    expect(store.marks.get('inherit.ts')).toEqual(merged);
+  });
+
+  it('preserves a newer dirty draft when the in-flight commit succeeds', async () => {
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', 'gamma', ''];
+    const baselineMark = createLineMark('m1', 0, 0, sourceLines);
+    store.marks.set('inflight-written.ts', [baselineMark]);
+    const { document, editor, key } = prepareWorkspaceDocument(
+      'inflight-written.ts',
+      sourceLines,
+      false,
+    );
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+    await controller.initialize();
+
+    const firstDirty = ['// top', ...sourceLines];
+    emitBufferChange(document, firstDirty, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// top\n')],
+    });
+    await flushAsyncWork();
+    selectEditorLines(editor, 0);
+    await controller.markState('question');
+    const firstSaved = firstDirty.join('\n');
+    setDiskText(firstSaved);
+    document.isDirty = false;
+
+    let releaseUpdate: (() => void) | undefined;
+    store.updateGate = new Promise<void>((resolve) => {
+      releaseUpdate = resolve;
+    });
+    emitWillSaveDocument(document);
+    emitSaveDocument(document);
+    await flushAsyncWork();
+    expect(store.updateCalls).toBe(1);
+    expect(inspectController(controller).committingDraftKeys.has(key)).toBe(true);
+
+    const secondDirty = ['// extra', ...firstDirty];
+    emitBufferChange(document, secondDirty, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// extra\n')],
+    });
+    await flushAsyncWork();
+    expect(inspectController(controller).documentStates.get(key)).toBe('dirty');
+    expect(decorationLineRanges(editor, 'question')).toEqual([{ startLine: 1, endLine: 1 }]);
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([{ startLine: 2, endLine: 2 }]);
+
+    store.nextUpdateStatus = 'written';
+    releaseUpdate?.();
+    await flushAsyncWork();
+
+    expect(inspectController(controller).drafts.has(key)).toBe(true);
+    expect(inspectController(controller).documentStates.get(key)).toBe('dirty');
+    expect(decorationLineRanges(editor, 'question')).toEqual([{ startLine: 1, endLine: 1 }]);
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([{ startLine: 2, endLine: 2 }]);
+    expect(store.marks.get('inflight-written.ts')).toEqual([
+      expect.objectContaining({ startLine: 0, endLine: 0, state: 'question' }),
+      expect.objectContaining({ id: 'm1', startLine: 1, endLine: 1, state: 'reviewed' }),
+    ]);
+  });
+
+  it('preserves a newer dirty draft when the in-flight commit fails and keeps the pending commit for discard', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', 'gamma', ''];
+    const baselineMark = createLineMark('m1', 0, 0, sourceLines);
+    store.marks.set('inflight-failed.ts', [baselineMark]);
+    const { document, editor, key } = prepareWorkspaceDocument(
+      'inflight-failed.ts',
+      sourceLines,
+      false,
+    );
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+    emitOpenTextDocument(document);
+    await flushAsyncWork();
+
+    const firstDirty = ['// top', ...sourceLines];
+    emitBufferChange(document, firstDirty, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// top\n')],
+    });
+    await flushAsyncWork();
+    selectEditorLines(editor, 0);
+    await controller.markState('question');
+    const firstSaved = firstDirty.join('\n');
+    setDiskText(firstSaved);
+    document.isDirty = false;
+
+    let releaseUpdate: (() => void) | undefined;
+    store.updateGate = new Promise<void>((resolve) => {
+      releaseUpdate = resolve;
+    });
+    store.nextUpdateStatus = 'failed';
+    emitWillSaveDocument(document);
+    emitSaveDocument(document);
+    await flushAsyncWork();
+    expect(store.updateCalls).toBe(1);
+
+    const secondDirty = ['// extra', ...firstDirty];
+    emitBufferChange(document, secondDirty, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// extra\n')],
+    });
+    await flushAsyncWork();
+    expect(inspectController(controller).documentStates.get(key)).toBe('dirty');
+    expect(decorationLineRanges(editor, 'question')).toEqual([{ startLine: 1, endLine: 1 }]);
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([{ startLine: 2, endLine: 2 }]);
+
+    releaseUpdate?.();
+    await flushAsyncWork();
+
+    expect(inspectController(controller).drafts.has(key)).toBe(true);
+    expect(inspectController(controller).pendingCommitDrafts.has(key)).toBe(true);
+    expect(inspectController(controller).documentStates.get(key)).toBe('dirty');
+    expect(decorationLineRanges(editor, 'question')).toEqual([{ startLine: 1, endLine: 1 }]);
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([{ startLine: 2, endLine: 2 }]);
+
+    store.updateGate = undefined;
+    store.nextUpdateStatus = 'written';
+    emitBufferChange(document, firstDirty, {
+      isDirty: false,
+      contentChanges: [
+        {
+          range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } },
+          text: '',
+        },
+      ],
+    });
+    await flushAsyncWork();
+
+    expect(inspectController(controller).drafts.has(key)).toBe(false);
+    expect(inspectController(controller).documentStates.get(key)).toBe('clean');
+    expect(decorationLineRanges(editor, 'question')).toEqual([]);
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(2_100);
+    await flushAsyncWork();
+
+    expect(store.marks.get('inflight-failed.ts')).toEqual([
+      expect.objectContaining({ startLine: 0, endLine: 0, state: 'question' }),
+      expect.objectContaining({ id: 'm1', startLine: 1, endLine: 1, state: 'reviewed' }),
+    ]);
+  });
+
+  it('hands a saved draft over to an immediate retry when onDidSave never arrives', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', ''];
+    const baselineMark = createLineMark('m1', 0, 0, sourceLines);
+    store.marks.set('ttl-saved.ts', [baselineMark]);
+    const { document, editor, key } = prepareWorkspaceDocument('ttl-saved.ts', sourceLines, false);
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+    emitOpenTextDocument(document);
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(60);
+    await flushAsyncWork();
+    store.updateCalls = 0;
+
+    const dirtyLines = ['// top', ...sourceLines];
+    emitBufferChange(document, dirtyLines, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// top\n')],
+    });
+    await flushAsyncWork();
+    selectEditorLines(editor, 0);
+    await controller.markState('question');
+    const savedText = dirtyLines.join('\n');
+    setDiskText(savedText);
+    document.isDirty = false;
+    emitWillSaveDocument(document);
+    emitChangeTextDocument({ document, contentChanges: [] });
+    await flushAsyncWork();
+
+    expect(inspectController(controller).pendingSaveAttempts.has(key)).toBe(true);
+    expect(inspectController(controller).drafts.has(key)).toBe(true);
+    expect(inspectController(controller).documentStates.get(key)).toBe('clean');
+    expect(decorationLineRanges(editor, 'question')).toEqual([]);
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([]);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushAsyncWork();
+    expect(inspectController(controller).drafts.has(key)).toBe(false);
+    expect(inspectController(controller).pendingCommitDrafts.has(key)).toBe(true);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushAsyncWork();
+
+    expect(inspectController(controller).drafts.has(key)).toBe(false);
+    expect(inspectController(controller).pendingSaveAttempts.has(key)).toBe(false);
+    const merged = store.marks.get('ttl-saved.ts') ?? [];
+    expect(merged.map((mark) => [mark.startLine, mark.endLine, mark.state])).toEqual([
+      [0, 0, 'question'],
+      [1, 1, 'reviewed'],
+    ]);
+    expect(merged.find((mark) => mark.state === 'reviewed')?.id).toBe('m1');
+    expect(merged.find((mark) => mark.state === 'reviewed')?.textHash).toBe(
+      baselineMark.textHash,
+    );
+  });
+
+  it('keeps the draft when a save attempt times out while the document stays dirty', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', ''];
+    const baselineMark = createLineMark('m1', 0, 0, sourceLines);
+    store.marks.set('ttl-dirty.ts', [baselineMark]);
+    store.trackedPaths.add('ttl-dirty.ts');
+    const { document, editor, key } = prepareWorkspaceDocument('ttl-dirty.ts', sourceLines, false);
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+    emitOpenTextDocument(document);
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(60);
+    await flushAsyncWork();
+    store.updateCalls = 0;
+
+    const dirtyLines = ['// top', ...sourceLines];
+    emitBufferChange(document, dirtyLines, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// top\n')],
+    });
+    await flushAsyncWork();
+    selectEditorLines(editor, 0);
+    await controller.markState('question');
+    expect(store.updateCalls).toBe(0);
+
+    emitWillSaveDocument(document);
+    await flushAsyncWork();
+    expect(inspectController(controller).pendingSaveAttempts.has(key)).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    await flushAsyncWork();
+    await vi.advanceTimersByTimeAsync(60);
+    await flushAsyncWork();
+
+    expect(inspectController(controller).pendingSaveAttempts.has(key)).toBe(false);
+    expect(inspectController(controller).drafts.has(key)).toBe(true);
+    expect(inspectController(controller).documentStates.get(key)).toBe('dirty');
+    expect(decorationLineRanges(editor, 'question')).toEqual([{ startLine: 0, endLine: 0 }]);
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([{ startLine: 1, endLine: 1 }]);
+    expect(store.marks.get('ttl-dirty.ts')).toEqual([baselineMark]);
+    expect(store.updateCalls).toBe(0);
+  });
+
+  it('schedules clean validation after onDidSave without a draft and skips it when dirty', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', ''];
+    const staleMark: Mark = {
+      id: 'stale',
+      startLine: 0,
+      endLine: 0,
+      state: 'reviewed',
+      textHash: hashMarkedLines(['different'], 0, 0),
+      markedAt: '2026-12-27T10:00:00.000Z',
+    };
+    store.marks.set('nodraft.ts', [staleMark]);
+    const { document, key } = prepareWorkspaceDocument('nodraft.ts', sourceLines, false);
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+
+    emitSaveDocument(document);
+    await flushAsyncWork();
+    expect(inspectController(controller).drafts.has(key)).toBe(false);
+    await vi.advanceTimersByTimeAsync(60);
+    await flushAsyncWork();
+    expect(store.marks.has('nodraft.ts')).toBe(false);
+
+    store.marks.set('nodraft.ts', [staleMark]);
+    emitSaveDocument(document);
+    await flushAsyncWork();
+    document.isDirty = true;
+    await vi.advanceTimersByTimeAsync(60);
+    await flushAsyncWork();
+    expect(store.marks.get('nodraft.ts')).toEqual([staleMark]);
+  });
+
+  it('keeps the pending commit entry when a rename happens while the retry reads the old path', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', ''];
+    const baselineMark = createLineMark('m1', 0, 0, sourceLines);
+    store.marks.set('retry-old.ts', [baselineMark]);
+    const { folder, document, editor, key } = prepareWorkspaceDocument(
+      'retry-old.ts',
+      sourceLines,
+      false,
+    );
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+    await controller.initialize();
+
+    const dirtyLines = ['// top', ...sourceLines];
+    emitBufferChange(document, dirtyLines, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// top\n')],
+    });
+    await flushAsyncWork();
+    selectEditorLines(editor, 0);
+    await controller.markState('question');
+    const savedText = dirtyLines.join('\n');
+    setDiskText(savedText);
+    document.isDirty = false;
+    store.nextUpdateStatus = 'failed';
+    emitWillSaveDocument(document);
+    emitSaveDocument(document);
+    await flushAsyncWork();
+    expect(inspectController(controller).pendingCommitDrafts.has(key)).toBe(true);
+
+    const oldUri = createUri(path.join(ROOT, 'retry-old.ts'));
+    const newRelative = 'retry-new.ts';
+    const newUri = createUri(path.join(ROOT, newRelative));
+    const newKey = newUri.toString();
+    const requestedUris: string[] = [];
+    let releaseOldRead: (() => void) | undefined;
+    const oldReadGate = new Promise<void>((resolve) => {
+      releaseOldRead = resolve;
+    });
+    vscodeMockState.readFile = async (uri: { toString(): string }) => {
+      requestedUris.push(uri.toString());
+      if (uri.toString() === oldUri.toString()) {
+        await oldReadGate;
+        const error = new Error('not found') as Error & { code: string };
+        error.code = 'FileNotFound';
+        throw error;
+      }
+      return new TextEncoder().encode(savedText);
+    };
+
+    store.nextUpdateStatus = 'written';
+    await vi.advanceTimersByTimeAsync(2_000);
+    await flushAsyncWork();
+    expect(requestedUris[0]).toBe(oldUri.toString());
+
+    const pendingMap = inspectController(controller).pendingCommitDrafts;
+    const entry = pendingMap.get(key);
+    expect(entry).toBeDefined();
+    if (!entry) {
+      throw new Error('expected pending commit entry');
+    }
+    store.marks.set(newRelative, store.marks.get('retry-old.ts') ?? []);
+    store.marks.delete('retry-old.ts');
+    pendingMap.delete(key);
+    entry.key = newKey;
+    entry.target = { folder, relativePath: newRelative };
+    pendingMap.set(newKey, entry);
+
+    releaseOldRead?.();
+    await flushAsyncWork();
+
+    expect(requestedUris).toContain(newUri.toString());
+    expect(requestedUris.indexOf(oldUri.toString())).toBeLessThan(
+      requestedUris.indexOf(newUri.toString()),
+    );
+    expect(pendingMap.has(newKey)).toBe(false);
+    expect(store.marks.has('retry-old.ts')).toBe(false);
+    const merged = store.marks.get(newRelative) ?? [];
+    expect(merged.map((mark) => [mark.startLine, mark.endLine, mark.state])).toEqual([
+      [0, 0, 'question'],
+      [1, 1, 'reviewed'],
+    ]);
   });
 });

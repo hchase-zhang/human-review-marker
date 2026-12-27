@@ -2,7 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import * as vscode from 'vscode';
 import type { TextChange } from './core/changes';
-import { computeLineChanges, resolveDocumentState, splitSourceTextLines } from './core/document-state';
+import {
+  computeLineChanges,
+  resolveDocumentState,
+  splitSourceTextLines,
+  type DocumentState,
+} from './core/document-state';
 import {
   applyDraftChanges,
   clearAllInDraft,
@@ -22,7 +27,9 @@ import type { MarkStore } from './store';
 
 const REVIEWED_COLOR_DEFAULT = 'rgba(46, 160, 67, 0.18)';
 const QUESTION_COLOR_DEFAULT = 'rgba(210, 153, 34, 0.22)';
-const PENDING_SAVE_TIMEOUT_MILLISECONDS = 5000;
+const SAVE_ATTEMPT_TIMEOUT_MILLISECONDS = 5_000;
+const CLEAN_VALIDATION_DELAY_MILLISECONDS = 50;
+const COMMIT_RETRY_DELAYS_MILLISECONDS = [2_000, 5_000, 15_000] as const;
 const DELETED_SOURCE_SETTLE_MILLISECONDS = 150;
 
 export interface ReviewMarkerControllerOptions {
@@ -42,6 +49,16 @@ interface FolderWatcher {
   subscriptions: vscode.Disposable[];
 }
 
+interface PendingCommitEntry {
+  key: string;
+  target: DocumentTarget;
+  draft: MarkDraft;
+  savedLines: readonly string[];
+  retryCount: number;
+  retryTimer?: ReturnType<typeof setTimeout>;
+  retryInFlight?: boolean;
+}
+
 export class ReviewMarkerController implements vscode.Disposable {
   private readonly store: MarkStore;
   private readonly output: vscode.OutputChannel;
@@ -49,8 +66,11 @@ export class ReviewMarkerController implements vscode.Disposable {
   private readonly disposables: vscode.Disposable[] = [];
   private readonly drafts = new Map<string, MarkDraft>();
   private readonly folderWatchers = new Map<string, FolderWatcher>();
-  private readonly pendingSaveDocuments = new Set<string>();
-  private readonly pendingSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly documentStates = new Map<string, DocumentState>();
+  private readonly pendingSaveAttempts = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly committingDraftKeys = new Set<string>();
+  private readonly cleanValidationTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly pendingCommitDrafts = new Map<string, PendingCommitEntry>();
   private readonly pendingDeleteTimers = new Set<ReturnType<typeof setTimeout>>();
   private reviewedDecoration!: vscode.TextEditorDecorationType;
   private questionDecoration!: vscode.TextEditorDecorationType;
@@ -71,7 +91,7 @@ export class ReviewMarkerController implements vscode.Disposable {
     }
     for (const document of vscode.workspace.textDocuments) {
       await this.reconcileDocumentState(document);
-      await this.validateDocument(document);
+      this.scheduleCleanValidation(document);
     }
     this.renderVisibleEditors();
   }
@@ -102,14 +122,29 @@ export class ReviewMarkerController implements vscode.Disposable {
       if (!selection) {
         return;
       }
-      this.drafts.delete(document.uri.toString());
-      const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) =>
-        applyMarkState(current, selection.lines, selection.startLine, selection.endLine, state, {
-          now: new Date().toISOString(),
-          newId: () => randomUUID(),
-        }),
-      );
+      const key = document.uri.toString();
+      this.drafts.delete(key);
+      const pendingCommit = this.pendingCommitDrafts.get(key);
+      const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) => {
+        const baseMarks = pendingCommit
+          ? mergeMarksOnSave(current, pendingCommit.draft, selection.lines)
+          : current;
+        return applyMarkState(
+          baseMarks,
+          selection.lines,
+          selection.startLine,
+          selection.endLine,
+          state,
+          {
+            now: new Date().toISOString(),
+            newId: () => randomUUID(),
+          },
+        );
+      });
       if (status !== 'failed') {
+        if (pendingCommit) {
+          this.removePendingCommit(key);
+        }
         this.renderVisibleEditors();
       }
       return;
@@ -167,17 +202,25 @@ export class ReviewMarkerController implements vscode.Disposable {
       if (!selection) {
         return;
       }
-      this.drafts.delete(document.uri.toString());
-      const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) =>
-        clearMarksInRange(
-          current,
+      const key = document.uri.toString();
+      this.drafts.delete(key);
+      const pendingCommit = this.pendingCommitDrafts.get(key);
+      const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) => {
+        const baseMarks = pendingCommit
+          ? mergeMarksOnSave(current, pendingCommit.draft, selection.lines)
+          : current;
+        return clearMarksInRange(
+          baseMarks,
           selection.lines,
           selection.startLine,
           selection.endLine,
           () => randomUUID(),
-        ),
-      );
+        );
+      });
       if (status !== 'failed') {
+        if (pendingCommit) {
+          this.removePendingCommit(key);
+        }
         this.renderVisibleEditors();
       }
       return;
@@ -221,9 +264,14 @@ export class ReviewMarkerController implements vscode.Disposable {
     }
     await this.store.ensureFolderLoaded(target.folder);
     if (await this.isDocumentInCleanState(document)) {
-      this.drafts.delete(document.uri.toString());
+      const key = document.uri.toString();
+      this.drafts.delete(key);
+      const pendingCommit = this.pendingCommitDrafts.get(key);
       const status = await this.store.updateFileMarks(target.folder, target.relativePath, () => []);
       if (status !== 'failed') {
+        if (pendingCommit) {
+          this.removePendingCommit(key);
+        }
         this.renderVisibleEditors();
       }
       return;
@@ -244,9 +292,23 @@ export class ReviewMarkerController implements vscode.Disposable {
     }
     this.disposed = true;
     this.drafts.clear();
-    for (const documentKey of [...this.pendingSaveDocuments]) {
-      this.clearPendingSave(documentKey);
+    this.documentStates.clear();
+    this.committingDraftKeys.clear();
+    for (const timer of this.pendingSaveAttempts.values()) {
+      clearTimeout(timer);
     }
+    this.pendingSaveAttempts.clear();
+    for (const timer of this.cleanValidationTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.cleanValidationTimers.clear();
+    for (const entry of this.pendingCommitDrafts.values()) {
+      if (entry.retryTimer) {
+        clearTimeout(entry.retryTimer);
+        entry.retryTimer = undefined;
+      }
+    }
+    this.pendingCommitDrafts.clear();
     for (const timer of this.pendingDeleteTimers) {
       clearTimeout(timer);
     }
@@ -285,6 +347,7 @@ export class ReviewMarkerController implements vscode.Disposable {
               await this.pruneStaleMarksForSource(folder, relativePath, uri);
             }
           }
+          this.triggerPendingCommitRetriesNow();
           this.renderVisibleEditors();
         });
       }),
@@ -298,27 +361,42 @@ export class ReviewMarkerController implements vscode.Disposable {
       vscode.workspace.onDidOpenTextDocument((document) => {
         void this.runSafely('open check', async () => {
           await this.reconcileDocumentState(document);
-          await this.validateDocument(document);
+          this.scheduleCleanValidation(document);
           this.renderVisibleEditors();
         });
       }),
       vscode.workspace.onDidCloseTextDocument((document) => {
         const documentKey = document.uri.toString();
         this.drafts.delete(documentKey);
-        this.clearPendingSave(documentKey);
+        this.documentStates.delete(documentKey);
+        this.clearPendingSaveAttempt(documentKey);
+        this.clearCleanValidationTimer(documentKey);
       }),
       vscode.workspace.onDidChangeTextDocument((event) => this.handleDocumentChanged(event)),
       vscode.workspace.onWillSaveTextDocument((event) => {
-        this.markPendingSave(event.document.uri.toString());
+        this.beginPendingSaveAttempt(event.document);
       }),
       vscode.workspace.onDidSaveTextDocument((document) => {
+        const key = document.uri.toString();
+        // Register the commit before clearing the save attempt so at least one
+        // of the two flags stays set throughout the handoff.
+        this.committingDraftKeys.add(key);
+        this.clearPendingSaveAttempt(key);
+        this.clearCleanValidationTimer(key);
+        const draftToCommit = this.drafts.get(key);
+
         void this.runSafely('save commit', async () => {
           try {
-            await this.commitDraftOnSave(document);
+            await this.commitDraftOnSave(document, draftToCommit);
           } finally {
-            this.clearPendingSave(document.uri.toString());
+            try {
+              await this.reconcileDocumentState(document);
+            } finally {
+              this.committingDraftKeys.delete(key);
+              this.scheduleCleanValidation(document);
+              this.renderVisibleEditors();
+            }
           }
-          this.renderVisibleEditors();
         });
       }),
       vscode.workspace.onDidRenameFiles((event) => {
@@ -351,7 +429,7 @@ export class ReviewMarkerController implements vscode.Disposable {
     }
     for (const document of vscode.workspace.textDocuments) {
       await this.reconcileDocumentState(document);
-      await this.validateDocument(document);
+      this.scheduleCleanValidation(document);
     }
     this.renderVisibleEditors();
   }
@@ -366,7 +444,10 @@ export class ReviewMarkerController implements vscode.Disposable {
     );
     const reloadMarks = () => {
       void this.runSafely('external marks change', async () => {
-        await this.store.reloadFolder(folder);
+        const changed = await this.store.reloadFolder(folder);
+        if (changed) {
+          this.triggerPendingCommitRetriesNow();
+        }
         this.renderVisibleEditors();
       });
     };
@@ -436,7 +517,7 @@ export class ReviewMarkerController implements vscode.Disposable {
       return;
     }
     const documentKey = uri.toString();
-    if (this.pendingSaveDocuments.has(documentKey)) {
+    if (this.hasPendingDraftState(documentKey)) {
       return;
     }
     if (this.store.getMarks(folder, relativePath).length === 0) {
@@ -448,7 +529,7 @@ export class ReviewMarkerController implements vscode.Disposable {
     }
     // A save may have started while the source file was being read; the save
     // commit owns validation of the freshly saved source lines.
-    if (this.pendingSaveDocuments.has(documentKey)) {
+    if (this.hasPendingDraftState(documentKey)) {
       return;
     }
     const document = vscode.workspace.textDocuments.find(
@@ -467,6 +548,10 @@ export class ReviewMarkerController implements vscode.Disposable {
     const sourceLines = splitSourceTextLines(sourceText);
     let removedCount = 0;
     const status = await this.store.updateFileMarks(folder, relativePath, (current) => {
+      if (this.hasPendingDraftState(documentKey)) {
+        removedCount = 0;
+        return current;
+      }
       const valid = validateMarksAgainstLines(current, sourceLines);
       removedCount = current.length - valid.length;
       return valid;
@@ -486,7 +571,8 @@ export class ReviewMarkerController implements vscode.Disposable {
     if (isMarksStoragePath(relativePath)) {
       return;
     }
-    if (this.pendingSaveDocuments.has(uri.toString())) {
+    const uriKey = uri.toString();
+    if (this.committingDraftKeys.has(uriKey) || this.pendingSaveAttempts.has(uriKey)) {
       return;
     }
     if (await this.sourceUriExists(uri)) {
@@ -507,7 +593,8 @@ export class ReviewMarkerController implements vscode.Disposable {
         continue;
       }
       const uri = vscode.Uri.joinPath(folder.uri, ...relativePath.split('/'));
-      if (this.pendingSaveDocuments.has(uri.toString())) {
+      const uriKey = uri.toString();
+      if (this.committingDraftKeys.has(uriKey) || this.pendingSaveAttempts.has(uriKey)) {
         continue;
       }
       if (!(await this.sourceUriExists(uri))) {
@@ -544,6 +631,19 @@ export class ReviewMarkerController implements vscode.Disposable {
     if (!target) {
       return;
     }
+
+    const key = document.uri.toString();
+    const isUndoOrRedo =
+      event.reason === vscode.TextDocumentChangeReason.Undo ||
+      event.reason === vscode.TextDocumentChangeReason.Redo;
+    const isContentResetWithoutDirtyFlag =
+      event.contentChanges.length > 0 && !document.isDirty;
+    if (isUndoOrRedo || isContentResetWithoutDirtyFlag) {
+      // Undo/Redo or content resets such as Revert/Discard are not the normal
+      // save dirty-flag event, whose contentChanges array is empty.
+      this.clearPendingSaveAttempt(key);
+    }
+
     if (event.contentChanges.length > 0) {
       // Snapshot the changed document synchronously with the event so later
       // async work never pairs these changes with a newer document state.
@@ -570,7 +670,7 @@ export class ReviewMarkerController implements vscode.Disposable {
     // either order, so every change event reconciles against the source file.
     void this.runSafely('document state check', async () => {
       await this.reconcileDocumentState(document);
-      await this.validateDocument(document);
+      this.scheduleCleanValidation(document);
       this.renderVisibleEditors();
     });
   }
@@ -587,68 +687,133 @@ export class ReviewMarkerController implements vscode.Disposable {
       this.drafts.set(key, applyDraftChanges(existing, changes, linesAfter));
       return;
     }
-    const baseline = this.store.getMarks(target.folder, target.relativePath);
-    this.drafts.set(key, createMarkDraftWithChanges(baseline, changes, linesAfter));
-  }
-
-  private markPendingSave(documentKey: string): void {
-    this.pendingSaveDocuments.add(documentKey);
-    const existingTimer = this.pendingSaveTimers.get(documentKey);
-    if (existingTimer) {
-      clearTimeout(existingTimer);
+    const pendingCommit = this.pendingCommitDrafts.get(key);
+    if (pendingCommit) {
+      this.drafts.set(key, applyDraftChanges(pendingCommit.draft, changes, linesAfter));
+    } else {
+      const baseline = this.store.getMarks(target.folder, target.relativePath);
+      this.drafts.set(key, createMarkDraftWithChanges(baseline, changes, linesAfter));
     }
-    const timer = setTimeout(() => {
-      this.pendingSaveDocuments.delete(documentKey);
-      this.pendingSaveTimers.delete(documentKey);
-    }, PENDING_SAVE_TIMEOUT_MILLISECONDS);
-    timer.unref?.();
-    this.pendingSaveTimers.set(documentKey, timer);
   }
 
-  private clearPendingSave(documentKey: string): void {
-    this.pendingSaveDocuments.delete(documentKey);
-    const timer = this.pendingSaveTimers.get(documentKey);
+  private beginPendingSaveAttempt(document: vscode.TextDocument): void {
+    const key = document.uri.toString();
+    this.clearPendingSaveAttempt(key);
+    const timer = setTimeout(() => {
+      this.pendingSaveAttempts.delete(key);
+      void this.runSafely('save attempt timeout settle', () =>
+        this.settleTimedOutSaveAttempt(document),
+      );
+    }, SAVE_ATTEMPT_TIMEOUT_MILLISECONDS);
+    timer.unref?.();
+    this.pendingSaveAttempts.set(key, timer);
+  }
+
+  private async settleTimedOutSaveAttempt(document: vscode.TextDocument): Promise<void> {
+    const key = document.uri.toString();
+    const draft = this.drafts.get(key);
+    const target = this.resolveDocument(document);
+    if (!document.isDirty && draft && target) {
+      // The dirty flag cleared but onDidSave never arrived: the source file is
+      // already saved, so hand the draft over for an immediate retry instead
+      // of discarding it.
+      const sourceText = await this.readSourceFileText(document);
+      if (
+        !this.disposed &&
+        sourceText !== undefined &&
+        !document.isDirty &&
+        document.getText() === sourceText &&
+        this.drafts.get(key) === draft
+      ) {
+        this.enqueuePendingCommit(key, target, draft, splitSourceTextLines(sourceText), 0);
+        this.drafts.delete(key);
+        this.documentStates.set(key, 'clean');
+        this.renderVisibleEditors();
+        return;
+      }
+    }
+    // The document is still dirty (for example a failed conflicting save whose
+    // prompt is unresolved); keep the draft and keep pruning frozen.
+    await this.reconcileDocumentState(document);
+    this.scheduleCleanValidation(document);
+    this.renderVisibleEditors();
+  }
+
+  private clearPendingSaveAttempt(key: string): void {
+    const timer = this.pendingSaveAttempts.get(key);
     if (timer) {
       clearTimeout(timer);
-      this.pendingSaveTimers.delete(documentKey);
+      this.pendingSaveAttempts.delete(key);
     }
   }
 
-  private async commitDraftOnSave(document: vscode.TextDocument): Promise<void> {
+  /** True while a live draft or unsettled save/commit must prevent in-place store pruning. */
+  private hasPendingDraftState(key: string): boolean {
+    return (
+      this.drafts.has(key) ||
+      this.committingDraftKeys.has(key) ||
+      this.pendingSaveAttempts.has(key) ||
+      this.pendingCommitDrafts.has(key)
+    );
+  }
+
+  private async commitDraftOnSave(
+    document: vscode.TextDocument,
+    draftToCommit: MarkDraft | undefined,
+  ): Promise<void> {
     const target = this.resolveDocument(document);
-    if (!target) {
+    if (!target || !draftToCommit) {
       return;
     }
     const key = document.uri.toString();
-    if (!this.drafts.has(key)) {
-      return;
-    }
     await this.store.ensureFolderLoaded(target.folder);
     const sourceText = await this.readSourceFileText(document);
     if (sourceText === undefined) {
+      this.settleDraftAfterCommitAttempt(document, draftToCommit);
       return;
     }
     if (resolveDocumentState(document.isDirty, document.getText(), sourceText) !== 'clean') {
+      // The user kept typing during the save, so the document is still dirty;
+      // skip this commit and keep the newer draft for the next save.
       return;
     }
-    const draft = this.drafts.get(key);
-    if (!draft) {
-      return;
-    }
+
     const savedLines = splitSourceTextLines(sourceText);
     const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) =>
-      mergeMarksOnSave(current, draft, savedLines),
+      mergeMarksOnSave(current, draftToCommit, savedLines),
     );
     if (status === 'failed') {
       this.output.appendLine(
-        `[review] Failed to commit mark draft for ${target.relativePath}; keeping the draft.`,
+        `[review] Failed to commit mark draft for ${target.relativePath}; scheduling retry.`,
       );
+      // Queue the retry (freezing store pruning) before settling the draft
+      // reference and display state.
+      this.enqueuePendingCommit(key, target, draftToCommit, savedLines);
+      this.settleDraftAfterCommitAttempt(document, draftToCommit);
       return;
     }
-    if (this.drafts.get(key) === draft) {
+
+    this.removePendingCommit(key);
+    this.settleDraftAfterCommitAttempt(document, draftToCommit);
+  }
+
+  /**
+   * Settles the draft reference and display state after a commit attempt
+   * without clobbering newer edits made while the transaction was in flight.
+   */
+  private settleDraftAfterCommitAttempt(
+    document: vscode.TextDocument,
+    draftToCommit: MarkDraft,
+  ): void {
+    const key = document.uri.toString();
+    if (document.isDirty) {
+      this.documentStates.set(key, 'dirty');
+      return;
+    }
+    if (this.drafts.get(key) === draftToCommit) {
       this.drafts.delete(key);
     }
-    await this.reconcileDocumentState(document);
+    this.documentStates.set(key, 'clean');
   }
 
   private async reconcileDocumentState(document: vscode.TextDocument): Promise<void> {
@@ -658,25 +823,179 @@ export class ReviewMarkerController implements vscode.Disposable {
     }
     const key = document.uri.toString();
     await this.store.ensureFolderLoaded(target.folder);
+
     if (document.isDirty) {
+      this.documentStates.set(key, 'dirty');
       if (!this.drafts.has(key)) {
         await this.createDraftForDirtyBuffer(document, target);
       }
       return;
     }
+
     const sourceText = await this.readSourceFileText(document);
     if (sourceText === undefined) {
       return;
     }
     const state = resolveDocumentState(document.isDirty, document.getText(), sourceText);
+    this.documentStates.set(key, state);
     if (state === 'clean') {
-      if (!this.pendingSaveDocuments.has(key)) {
+      // Keep the draft only during an active save handoff or commit; display
+      // selection is controlled separately by documentStates.
+      if (!this.pendingSaveAttempts.has(key) && !this.committingDraftKeys.has(key)) {
         this.drafts.delete(key);
       }
       return;
     }
     if (!this.drafts.has(key)) {
       await this.createDraftForDirtyBuffer(document, target);
+    }
+  }
+
+  private removePendingCommit(key: string): void {
+    const entry = this.pendingCommitDrafts.get(key);
+    if (entry) {
+      this.removePendingCommitByEntry(entry);
+    }
+  }
+
+  private removePendingCommitByEntry(entry: PendingCommitEntry): void {
+    if (entry.retryTimer) {
+      clearTimeout(entry.retryTimer);
+      entry.retryTimer = undefined;
+    }
+    if (this.pendingCommitDrafts.get(entry.key) === entry) {
+      this.pendingCommitDrafts.delete(entry.key);
+    }
+  }
+
+  private enqueuePendingCommit(
+    key: string,
+    target: DocumentTarget,
+    draft: MarkDraft,
+    savedLines: readonly string[],
+    initialDelayMs: number = COMMIT_RETRY_DELAYS_MILLISECONDS[0],
+  ): void {
+    this.removePendingCommit(key);
+    const entry: PendingCommitEntry = {
+      key,
+      target,
+      draft,
+      savedLines,
+      retryCount: 0,
+      retryInFlight: false,
+    };
+    this.pendingCommitDrafts.set(key, entry);
+    this.scheduleNextPendingCommitAttempt(entry, initialDelayMs);
+  }
+
+  private scheduleNextPendingCommitAttempt(entry: PendingCommitEntry, delayMs: number): void {
+    if (entry.retryTimer) {
+      clearTimeout(entry.retryTimer);
+    }
+    const timer = setTimeout(() => {
+      entry.retryTimer = undefined;
+      void this.runSafely('pending commit retry', () => this.runPendingCommitRetry(entry));
+    }, delayMs);
+    timer.unref?.();
+    entry.retryTimer = timer;
+  }
+
+  private triggerPendingCommitRetriesNow(): void {
+    for (const entry of [...this.pendingCommitDrafts.values()]) {
+      if (!entry.retryInFlight) {
+        this.scheduleNextPendingCommitAttempt(entry, 0);
+      }
+    }
+  }
+
+  private async runPendingCommitRetry(entry: PendingCommitEntry): Promise<void> {
+    if (
+      this.disposed ||
+      entry.retryInFlight ||
+      this.pendingCommitDrafts.get(entry.key) !== entry
+    ) {
+      return;
+    }
+    entry.retryInFlight = true;
+    try {
+      // Snapshot the target on each pass so a rename mid-flight can redirect
+      // the retry to the new path without losing the entry.
+      for (let targetPass = 0; targetPass < 3; targetPass += 1) {
+        if (this.disposed || this.pendingCommitDrafts.get(entry.key) !== entry) {
+          return;
+        }
+        const attemptTarget = entry.target;
+        const sourceUri = vscode.Uri.joinPath(
+          attemptTarget.folder.uri,
+          ...attemptTarget.relativePath.split('/'),
+        );
+        const sourceText = await this.readTextFromUri(sourceUri);
+        if (this.disposed || this.pendingCommitDrafts.get(entry.key) !== entry) {
+          return;
+        }
+        if (entry.target !== attemptTarget) {
+          // A rename migrated the entry while the old path was being read;
+          // re-read the new target instead of dropping the entry.
+          continue;
+        }
+        if (sourceText === undefined) {
+          // The target is unchanged and its source file no longer exists;
+          // orphaned marks are handled by the existing deletion cleanup.
+          this.removePendingCommitByEntry(entry);
+          return;
+        }
+
+        const latestSavedLines = splitSourceTextLines(sourceText);
+        const status = await this.store.updateFileMarks(
+          attemptTarget.folder,
+          attemptTarget.relativePath,
+          (current) => {
+            // Re-check synchronously inside the transaction in case the entry
+            // was replaced, removed, or migrated while the transaction queued.
+            if (
+              this.pendingCommitDrafts.get(entry.key) !== entry ||
+              entry.target !== attemptTarget
+            ) {
+              return current;
+            }
+            return mergeMarksOnSave(current, entry.draft, latestSavedLines);
+          },
+        );
+        if (this.disposed || this.pendingCommitDrafts.get(entry.key) !== entry) {
+          return;
+        }
+        if (entry.target !== attemptTarget) {
+          continue;
+        }
+
+        if (status === 'written' || status === 'unchanged') {
+          this.removePendingCommitByEntry(entry);
+          this.renderVisibleEditors();
+          return;
+        }
+
+        entry.retryCount += 1;
+        const nextDelay = COMMIT_RETRY_DELAYS_MILLISECONDS[entry.retryCount];
+        if (nextDelay !== undefined) {
+          this.scheduleNextPendingCommitAttempt(entry, nextDelay);
+        } else {
+          this.output.appendLine(
+            `[review] Automatic retry pending until next focus or marks.json change for ${entry.target.relativePath}.`,
+          );
+        }
+        return;
+      }
+      // The target changed during three consecutive read/write passes; fall
+      // back to a normal delayed retry on the final path.
+      if (!this.disposed && this.pendingCommitDrafts.get(entry.key) === entry) {
+        this.scheduleNextPendingCommitAttempt(
+          entry,
+          COMMIT_RETRY_DELAYS_MILLISECONDS[entry.retryCount] ??
+            COMMIT_RETRY_DELAYS_MILLISECONDS[0],
+        );
+      }
+    } finally {
+      entry.retryInFlight = false;
     }
   }
 
@@ -744,9 +1063,18 @@ export class ReviewMarkerController implements vscode.Disposable {
     }
 
     const sourceLines = splitSourceTextLines(sourceText);
-    const changes = computeLineChanges(sourceLines, bufferLinesSnapshot);
-    const baselineMarks = this.store.getMarks(target.folder, target.relativePath);
-    const draft = createMarkDraftWithChanges(baselineMarks, changes, bufferLinesSnapshot);
+    const pendingCommit = this.pendingCommitDrafts.get(key);
+    const draft = pendingCommit
+      ? applyDraftChanges(
+          pendingCommit.draft,
+          computeLineChanges(pendingCommit.savedLines, bufferLinesSnapshot),
+          bufferLinesSnapshot,
+        )
+      : createMarkDraftWithChanges(
+          this.store.getMarks(target.folder, target.relativePath),
+          computeLineChanges(sourceLines, bufferLinesSnapshot),
+          bufferLinesSnapshot,
+        );
     if (resolveDocumentState(document.isDirty, document.getText(), sourceText) !== 'dirty') {
       return undefined;
     }
@@ -765,22 +1093,63 @@ export class ReviewMarkerController implements vscode.Disposable {
     return { lines, startLine: range.startLine, endLine: range.endLine };
   }
 
-  private async validateDocument(document: vscode.TextDocument): Promise<void> {
+  private scheduleCleanValidation(document: vscode.TextDocument): void {
+    if (this.disposed) {
+      return;
+    }
+    const key = document.uri.toString();
+    this.clearCleanValidationTimer(key);
+    const timer = setTimeout(() => {
+      this.cleanValidationTimers.delete(key);
+      void this.runSafely('clean mark validation', () => this.runCleanValidation(document));
+    }, CLEAN_VALIDATION_DELAY_MILLISECONDS);
+    timer.unref?.();
+    this.cleanValidationTimers.set(key, timer);
+  }
+
+  private clearCleanValidationTimer(key: string): void {
+    const timer = this.cleanValidationTimers.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      this.cleanValidationTimers.delete(key);
+    }
+  }
+
+  private async runCleanValidation(document: vscode.TextDocument): Promise<void> {
     const target = this.resolveDocument(document);
     if (!target) {
       return;
     }
-    if (this.pendingSaveDocuments.has(document.uri.toString())) {
+    const key = document.uri.toString();
+    if (this.disposed || this.hasPendingDraftState(key)) {
       return;
     }
-    const lines = getDocumentLines(document);
+    const linesSnapshot = getDocumentLines(document);
+    const bufferTextSnapshot = document.getText();
     await this.store.ensureFolderLoaded(target.folder);
-    if (!(await this.isDocumentInCleanState(document))) {
+    if (this.hasPendingDraftState(key) || !(await this.isDocumentInCleanState(document))) {
+      return;
+    }
+    if (
+      this.hasPendingDraftState(key) ||
+      document.isDirty ||
+      document.getText() !== bufferTextSnapshot
+    ) {
       return;
     }
     let removedCount = 0;
     const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) => {
-      const valid = validateMarksAgainstLines(current, lines);
+      // The transaction runs synchronously; re-check the document and all
+      // draft/save/retry flags before removing any marks.
+      if (
+        this.hasPendingDraftState(key) ||
+        document.isDirty ||
+        document.getText() !== bufferTextSnapshot
+      ) {
+        removedCount = 0;
+        return current;
+      }
+      const valid = validateMarksAgainstLines(current, linesSnapshot);
       removedCount = current.length - valid.length;
       return valid;
     });
@@ -854,7 +1223,10 @@ export class ReviewMarkerController implements vscode.Disposable {
 
     // Clean documents display the persisted marks; dirty documents display the
     // in-memory mark draft for this editor process.
-    const draft = this.drafts.get(document.uri.toString());
+    const documentKey = document.uri.toString();
+    const displayState =
+      this.documentStates.get(documentKey) ?? (document.isDirty ? 'dirty' : 'clean');
+    const draft = displayState === 'dirty' ? this.drafts.get(documentKey) : undefined;
     const storedMarks = draft ? draft.marks : this.store.getMarks(target.folder, target.relativePath);
     if (storedMarks.length === 0) {
       editor.setDecorations(this.reviewedDecoration, []);
