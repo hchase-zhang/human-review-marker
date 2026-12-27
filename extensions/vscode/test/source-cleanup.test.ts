@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { isMarksStoragePath, isPathAtOrUnder, shouldPruneStaleMarks } from '../src/core/source-cleanup';
+import {
+  isMarksStoragePath,
+  isPathAtOrUnder,
+  mapRelativePathUnderRename,
+  shouldPruneStaleMarks,
+} from '../src/core/source-cleanup';
 
 describe('isMarksStoragePath', () => {
   it('matches the marks directory and files inside it', () => {
@@ -26,6 +31,30 @@ describe('isPathAtOrUnder', () => {
     expect(isPathAtOrUnder('src/deleted.ts.bak', 'src/deleted.ts')).toBe(false);
     expect(isPathAtOrUnder('src/dir2/file.ts', 'src/dir')).toBe(false);
     expect(isPathAtOrUnder('src/file.ts', 'src/dir')).toBe(false);
+  });
+});
+
+describe('mapRelativePathUnderRename', () => {
+  it('maps an exact file rename', () => {
+    expect(mapRelativePathUnderRename('src/a.ts', 'src/a.ts', 'src/b.ts')).toBe('src/b.ts');
+  });
+
+  it('maps files nested under a renamed directory', () => {
+    expect(mapRelativePathUnderRename('src/a.ts', 'src', 'src-new')).toBe('src-new/a.ts');
+    expect(mapRelativePathUnderRename('src/nested/b.ts', 'src', 'dest/lib')).toBe(
+      'dest/lib/nested/b.ts',
+    );
+  });
+
+  it('does not match sibling paths that share a prefix', () => {
+    expect(mapRelativePathUnderRename('dir2/a.ts', 'dir', 'renamed')).toBeUndefined();
+    expect(mapRelativePathUnderRename('dir.bak/a.ts', 'dir', 'renamed')).toBeUndefined();
+    expect(mapRelativePathUnderRename('other/a.ts', 'dir', 'renamed')).toBeUndefined();
+  });
+
+  it('matches paths case-sensitively', () => {
+    expect(mapRelativePathUnderRename('Dir/a.ts', 'dir', 'renamed')).toBeUndefined();
+    expect(mapRelativePathUnderRename('Dir/a.ts', 'Dir', 'renamed')).toBe('renamed/a.ts');
   });
 });
 

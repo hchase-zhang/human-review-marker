@@ -18,7 +18,12 @@ import {
 import type { MarkDraft } from './core/draft';
 import { applyMarkState, clearMarksInRange, validateMarksAgainstLines } from './core/marks';
 import { mergeMarksOnSave } from './core/save-merge';
-import { isMarksStoragePath, shouldPruneStaleMarks } from './core/source-cleanup';
+import {
+  isMarksStoragePath,
+  isPathAtOrUnder,
+  mapRelativePathUnderRename,
+  shouldPruneStaleMarks,
+} from './core/source-cleanup';
 import { selectionToLineRange } from './core/selection';
 import { MARKS_FILE_RELATIVE_PATH } from './core/types';
 import type { MarkState } from './core/types';
@@ -29,6 +34,7 @@ const REVIEWED_COLOR_DEFAULT = 'rgba(46, 160, 67, 0.18)';
 const QUESTION_COLOR_DEFAULT = 'rgba(210, 153, 34, 0.22)';
 const SAVE_ATTEMPT_TIMEOUT_MILLISECONDS = 5_000;
 const CLEAN_VALIDATION_DELAY_MILLISECONDS = 50;
+const CLOSED_DRAFT_RETENTION_MILLISECONDS = 10_000;
 const COMMIT_RETRY_DELAYS_MILLISECONDS = [2_000, 5_000, 15_000] as const;
 const DELETED_SOURCE_SETTLE_MILLISECONDS = 150;
 
@@ -59,6 +65,11 @@ interface PendingCommitEntry {
   retryInFlight?: boolean;
 }
 
+interface ClosedDraftEntry {
+  draft: MarkDraft;
+  expiresTimer: ReturnType<typeof setTimeout>;
+}
+
 export class ReviewMarkerController implements vscode.Disposable {
   private readonly store: MarkStore;
   private readonly output: vscode.OutputChannel;
@@ -71,6 +82,7 @@ export class ReviewMarkerController implements vscode.Disposable {
   private readonly committingDraftKeys = new Set<string>();
   private readonly cleanValidationTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly pendingCommitDrafts = new Map<string, PendingCommitEntry>();
+  private readonly recentlyClosedDrafts = new Map<string, ClosedDraftEntry>();
   private readonly pendingDeleteTimers = new Set<ReturnType<typeof setTimeout>>();
   private reviewedDecoration!: vscode.TextEditorDecorationType;
   private questionDecoration!: vscode.TextEditorDecorationType;
@@ -309,6 +321,10 @@ export class ReviewMarkerController implements vscode.Disposable {
       }
     }
     this.pendingCommitDrafts.clear();
+    for (const entry of this.recentlyClosedDrafts.values()) {
+      clearTimeout(entry.expiresTimer);
+    }
+    this.recentlyClosedDrafts.clear();
     for (const timer of this.pendingDeleteTimers) {
       clearTimeout(timer);
     }
@@ -367,7 +383,11 @@ export class ReviewMarkerController implements vscode.Disposable {
       }),
       vscode.workspace.onDidCloseTextDocument((document) => {
         const documentKey = document.uri.toString();
-        this.drafts.delete(documentKey);
+        const draft = this.drafts.get(documentKey);
+        if (draft) {
+          this.drafts.delete(documentKey);
+          this.stashRecentlyClosedDraft(documentKey, draft);
+        }
         this.documentStates.delete(documentKey);
         this.clearPendingSaveAttempt(documentKey);
         this.clearCleanValidationTimer(documentKey);
@@ -400,8 +420,18 @@ export class ReviewMarkerController implements vscode.Disposable {
         });
       }),
       vscode.workspace.onDidRenameFiles((event) => {
+        // Migrate drafts synchronously before any async store transaction so
+        // later change/close events observe consistent state.
+        this.migrateStateForRenamedFiles(event.files);
         void this.runSafely('rename files', async () => {
           await this.store.renameFiles(event.files);
+          for (const document of vscode.workspace.textDocuments) {
+            if (!this.isDocumentUnderRenamedTargets(document, event.files)) {
+              continue;
+            }
+            await this.reconcileDocumentState(document);
+            this.scheduleCleanValidation(document);
+          }
           this.renderVisibleEditors();
         });
       }),
@@ -432,6 +462,197 @@ export class ReviewMarkerController implements vscode.Disposable {
       this.scheduleCleanValidation(document);
     }
     this.renderVisibleEditors();
+  }
+
+  private stashRecentlyClosedDraft(key: string, draft: MarkDraft): void {
+    const existing = this.recentlyClosedDrafts.get(key);
+    if (existing) {
+      clearTimeout(existing.expiresTimer);
+    }
+    const expiresTimer = setTimeout(() => {
+      this.recentlyClosedDrafts.delete(key);
+    }, CLOSED_DRAFT_RETENTION_MILLISECONDS);
+    expiresTimer.unref?.();
+    this.recentlyClosedDrafts.set(key, { draft, expiresTimer });
+  }
+
+  private isDocumentUnderRenamedTargets(
+    document: vscode.TextDocument,
+    files: readonly { oldUri: vscode.Uri; newUri: vscode.Uri }[],
+  ): boolean {
+    const target = this.resolveDocument(document);
+    if (!target) {
+      return false;
+    }
+    return files.some(({ newUri }) => {
+      const newFolder = vscode.workspace.getWorkspaceFolder(newUri);
+      if (!newFolder || newFolder.uri.toString() !== target.folder.uri.toString()) {
+        return false;
+      }
+      const newBaseRelative = workspaceRelativePath(newFolder, newUri);
+      return newBaseRelative !== undefined && isPathAtOrUnder(target.relativePath, newBaseRelative);
+    });
+  }
+
+  private resolveRenamedLocation(
+    candidateUri: vscode.Uri,
+    files: readonly { oldUri: vscode.Uri; newUri: vscode.Uri }[],
+  ): { newUri: vscode.Uri; target: DocumentTarget } | undefined {
+    const candidateFolder = vscode.workspace.getWorkspaceFolder(candidateUri);
+    const candidateRelative = candidateFolder
+      ? workspaceRelativePath(candidateFolder, candidateUri)
+      : undefined;
+    if (!candidateFolder || candidateRelative === undefined) {
+      return undefined;
+    }
+    for (const { oldUri, newUri } of files) {
+      const oldFolder = vscode.workspace.getWorkspaceFolder(oldUri);
+      const newFolder = vscode.workspace.getWorkspaceFolder(newUri);
+      const oldRelative = oldFolder ? workspaceRelativePath(oldFolder, oldUri) : undefined;
+      const newRelative = newFolder ? workspaceRelativePath(newFolder, newUri) : undefined;
+      if (
+        !oldFolder ||
+        !newFolder ||
+        oldRelative === undefined ||
+        newRelative === undefined
+      ) {
+        continue;
+      }
+      const mappedRelative = mapRelativePathUnderRename(
+        candidateRelative,
+        oldRelative,
+        newRelative,
+      );
+      if (mappedRelative === undefined) {
+        continue;
+      }
+      const targetNewUri =
+        candidateRelative === oldRelative
+          ? newUri
+          : vscode.Uri.joinPath(newFolder.uri, ...mappedRelative.split('/'));
+      const resolvedNewFolder = vscode.workspace.getWorkspaceFolder(targetNewUri) ?? newFolder;
+      const resolvedNewRelative = workspaceRelativePath(resolvedNewFolder, targetNewUri);
+      if (resolvedNewRelative === undefined) {
+        continue;
+      }
+      return {
+        newUri: targetNewUri,
+        target: { folder: resolvedNewFolder, relativePath: resolvedNewRelative },
+      };
+    }
+    return undefined;
+  }
+
+  private migrateStateForRenamedFiles(
+    files: readonly { oldUri: vscode.Uri; newUri: vscode.Uri }[],
+  ): void {
+    if (files.length === 0) {
+      return;
+    }
+    const migratedTargetKeys = new Set<string>();
+
+    for (const oldKey of [...this.drafts.keys()]) {
+      const renamed = this.resolveRenamedLocation(vscode.Uri.parse(oldKey), files);
+      if (!renamed) {
+        continue;
+      }
+      const sourceDraft = this.drafts.get(oldKey);
+      if (!sourceDraft) {
+        continue;
+      }
+      const newKey = renamed.newUri.toString();
+      if (oldKey !== newKey) {
+        this.drafts.delete(oldKey);
+      }
+      this.drafts.set(newKey, sourceDraft);
+      migratedTargetKeys.add(newKey);
+    }
+
+    for (const closedKey of [...this.recentlyClosedDrafts.keys()]) {
+      const renamed = this.resolveRenamedLocation(vscode.Uri.parse(closedKey), files);
+      if (!renamed) {
+        continue;
+      }
+      const closedEntry = this.recentlyClosedDrafts.get(closedKey);
+      if (!closedEntry) {
+        continue;
+      }
+      clearTimeout(closedEntry.expiresTimer);
+      this.recentlyClosedDrafts.delete(closedKey);
+      const newKey = renamed.newUri.toString();
+      const hasOpenDirtyTarget = vscode.workspace.textDocuments.some(
+        (document) => document.uri.toString() === newKey && document.isDirty,
+      );
+      if (hasOpenDirtyTarget && !migratedTargetKeys.has(newKey)) {
+        this.drafts.set(newKey, closedEntry.draft);
+        migratedTargetKeys.add(newKey);
+      }
+    }
+
+    for (const newKey of [...this.drafts.keys()]) {
+      if (migratedTargetKeys.has(newKey)) {
+        continue;
+      }
+      const document = vscode.workspace.textDocuments.find(
+        (candidate) => candidate.uri.toString() === newKey,
+      );
+      if (document && this.isDocumentUnderRenamedTargets(document, files)) {
+        this.drafts.delete(newKey);
+      }
+    }
+
+    for (const oldKey of [...this.pendingSaveAttempts.keys()]) {
+      const renamed = this.resolveRenamedLocation(vscode.Uri.parse(oldKey), files);
+      if (!renamed) {
+        continue;
+      }
+      const newKey = renamed.newUri.toString();
+      this.clearPendingSaveAttempt(oldKey);
+      const newDocument = vscode.workspace.textDocuments.find(
+        (document) => document.uri.toString() === newKey,
+      );
+      if (newDocument) {
+        this.beginPendingSaveAttempt(newDocument);
+      }
+    }
+
+    for (const oldKey of [...this.documentStates.keys()]) {
+      const renamed = this.resolveRenamedLocation(vscode.Uri.parse(oldKey), files);
+      if (!renamed) {
+        continue;
+      }
+      const newKey = renamed.newUri.toString();
+      const state = this.documentStates.get(oldKey);
+      if (!state) {
+        continue;
+      }
+      if (oldKey !== newKey) {
+        this.documentStates.delete(oldKey);
+      }
+      this.documentStates.set(newKey, state);
+    }
+
+    for (const oldKey of [...this.pendingCommitDrafts.keys()]) {
+      const renamed = this.resolveRenamedLocation(vscode.Uri.parse(oldKey), files);
+      if (!renamed) {
+        continue;
+      }
+      const newKey = renamed.newUri.toString();
+      const entry = this.pendingCommitDrafts.get(oldKey);
+      if (!entry) {
+        continue;
+      }
+      if (oldKey !== newKey) {
+        this.pendingCommitDrafts.delete(oldKey);
+      }
+      const existingNewEntry = this.pendingCommitDrafts.get(newKey);
+      if (existingNewEntry && existingNewEntry !== entry) {
+        this.removePendingCommitByEntry(existingNewEntry);
+      }
+      entry.key = newKey;
+      entry.target = renamed.target;
+      this.pendingCommitDrafts.set(newKey, entry);
+    }
   }
 
   private ensureFolderWatcher(folder: vscode.WorkspaceFolder): void {

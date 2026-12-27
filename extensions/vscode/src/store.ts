@@ -3,7 +3,7 @@ import { TextDecoder, TextEncoder } from 'node:util';
 import * as vscode from 'vscode';
 import { MarksFilePersistence } from './core/marks-persistence';
 import type { MarksStorageAdapter, MarksTransactionStatus } from './core/marks-persistence';
-import { isPathAtOrUnder } from './core/source-cleanup';
+import { isPathAtOrUnder, mapRelativePathUnderRename } from './core/source-cleanup';
 import { MARKS_DIRECTORY } from './core/types';
 import type { FileMarks, Mark } from './core/types';
 import { isFileNotFound, workspaceRelativePath } from './paths';
@@ -189,7 +189,7 @@ export class MarkStore implements vscode.Disposable {
       const movedEntries: [originalKey: string, targetKey: string, entry: FileMarks][] = [];
       const removalStatus = await oldEntry.persistence.runTransaction((current) => {
         for (const key of Object.keys(current.files)) {
-          const target = mapRenamedPath(key, oldRelative, newRelative);
+          const target = mapRelativePathUnderRename(key, oldRelative, newRelative);
           if (target === undefined) {
             continue;
           }
@@ -305,16 +305,6 @@ function removeMarksUnderPath(files: Record<string, FileMarks>, relativePath: st
   return removedMarks;
 }
 
-function mapRenamedPath(key: string, oldRelativePath: string, newRelativePath: string): string | undefined {
-  if (key === oldRelativePath) {
-    return newRelativePath;
-  }
-  if (key.startsWith(`${oldRelativePath}/`)) {
-    return `${newRelativePath}/${key.slice(oldRelativePath.length + 1)}`;
-  }
-  return undefined;
-}
-
 function migrateMarksInFile(
   files: Record<string, FileMarks>,
   oldRelativePath: string,
@@ -322,7 +312,7 @@ function migrateMarksInFile(
 ): void {
   const movedEntries: [string, FileMarks][] = [];
   for (const key of Object.keys(files)) {
-    const target = mapRenamedPath(key, oldRelativePath, newRelativePath);
+    const target = mapRelativePathUnderRename(key, oldRelativePath, newRelativePath);
     if (target === undefined) {
       continue;
     }

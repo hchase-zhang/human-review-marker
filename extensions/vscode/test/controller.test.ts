@@ -8,7 +8,9 @@ import type { Mark } from '../src/core/types';
 import type { MarkStore } from '../src/store';
 import {
   emitChangeTextDocument,
+  emitCloseTextDocument,
   emitOpenTextDocument,
+  emitRenameFiles,
   emitSaveDocument,
   emitWillSaveDocument,
   emitWindowState,
@@ -27,6 +29,7 @@ class FakeStore {
   onReload: (() => void) | undefined;
   updateGate: Promise<void> | undefined;
   beforeMutate: (() => void) | undefined;
+  renameGate: Promise<void> | undefined;
 
   async ensureFolderLoaded(): Promise<void> {}
 
@@ -87,6 +90,66 @@ class FakeStore {
       }
     }
     return { status: 'written', removedMarks };
+  }
+
+  async renameFiles(
+    files: readonly {
+      oldUri: { fsPath: string };
+      newUri: { fsPath: string };
+    }[],
+  ): Promise<void> {
+    this.calls.push('renameFiles');
+    if (this.renameGate) {
+      await this.renameGate;
+    }
+    const relativeOf = (uri: { fsPath: string }): string | undefined => {
+      const relative = path.relative(ROOT, uri.fsPath);
+      if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
+        return undefined;
+      }
+      return relative.split(path.sep).join('/');
+    };
+    for (const { oldUri, newUri } of files) {
+      const oldRelative = relativeOf(oldUri);
+      const newRelative = relativeOf(newUri);
+      if (!oldRelative || !newRelative) {
+        continue;
+      }
+      const movedMarks: [string, Mark[]][] = [];
+      for (const key of [...this.marks.keys()]) {
+        let target: string | undefined;
+        if (key === oldRelative) {
+          target = newRelative;
+        } else if (key.startsWith(`${oldRelative}/`)) {
+          target = `${newRelative}/${key.slice(oldRelative.length + 1)}`;
+        }
+        if (target === undefined) {
+          continue;
+        }
+        movedMarks.push([target, this.marks.get(key)!]);
+        this.marks.delete(key);
+      }
+      for (const [target, marks] of movedMarks) {
+        this.marks.set(target, marks);
+      }
+      const movedTracked: string[] = [];
+      for (const key of [...this.trackedPaths]) {
+        let target: string | undefined;
+        if (key === oldRelative) {
+          target = newRelative;
+        } else if (key.startsWith(`${oldRelative}/`)) {
+          target = `${newRelative}/${key.slice(oldRelative.length + 1)}`;
+        }
+        if (target === undefined) {
+          continue;
+        }
+        movedTracked.push(target);
+        this.trackedPaths.delete(key);
+      }
+      for (const target of movedTracked) {
+        this.trackedPaths.add(target);
+      }
+    }
   }
 }
 
@@ -209,6 +272,10 @@ function inspectController(controller: ReviewMarkerController) {
     documentStates: Map<string, string>;
     pendingSaveAttempts: Map<string, unknown>;
     committingDraftKeys: Set<string>;
+    recentlyClosedDrafts: Map<
+      string,
+      { draft: { marks: readonly Mark[] }; expiresTimer: ReturnType<typeof setTimeout> }
+    >;
     pendingCommitDrafts: Map<
       string,
       {
@@ -286,6 +353,19 @@ function selectEditorLines(
 
 function setDiskText(text: string): void {
   vscodeMockState.readFile = async () => new TextEncoder().encode(text);
+}
+
+function setDiskTextByPath(textByPath: Record<string, string>): void {
+  vscodeMockState.readFile = async (uri: { fsPath: string }) => {
+    const relative = path.relative(ROOT, uri.fsPath).split(path.sep).join('/');
+    const text = textByPath[relative];
+    if (text === undefined) {
+      const error = new Error('not found') as Error & { code: string };
+      error.code = 'FileNotFound';
+      throw error;
+    }
+    return new TextEncoder().encode(text);
+  };
 }
 
 describe('ReviewMarkerController', () => {
@@ -1375,5 +1455,403 @@ describe('ReviewMarkerController', () => {
       [0, 0, 'question'],
       [1, 1, 'reviewed'],
     ]);
+  });
+
+  it('migrates a dirty draft when an open dirty file is renamed in the IDE', async () => {
+    const store = new FakeStore();
+    const folder = createFolder();
+    const sourceLines = ['l0', 'l1', 'l2', 'l3', 'l4', 'l5', ''];
+    const m1 = createLineMark('m1', 1, 1, sourceLines, 'reviewed');
+    const m2 = createLineMark('m2', 3, 3, sourceLines, 'question');
+    store.marks.set('rn.ts', [m1, m2]);
+    const oldDoc = createMutableDocument(createUri(path.join(ROOT, 'rn.ts')), sourceLines, false);
+    const oldEditor = createEditor(oldDoc);
+    vscodeMockState.workspaceFolders = [folder];
+    vscodeMockState.textDocuments = [oldDoc];
+    vscodeMockState.activeTextEditor = oldEditor;
+    vscodeMockState.visibleTextEditors = [oldEditor];
+    vscodeMockState.findWorkspaceFolder = (uri: { fsPath: string }) =>
+      uri.fsPath.startsWith(ROOT) ? folder : undefined;
+    setDiskTextByPath({ 'rn.ts': sourceLines.join('\n'), 'rn-new.ts': sourceLines.join('\n') });
+    const { controller } = createController(store);
+    emitOpenTextDocument(oldDoc);
+    await flushAsyncWork();
+
+    const dirtyLines = ['// a', '// b', ...sourceLines];
+    emitBufferChange(oldDoc, dirtyLines, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// a\n// b\n')],
+    });
+    await flushAsyncWork();
+    selectEditorLines(oldEditor, 6);
+    await controller.markState('question');
+    const oldKey = oldDoc.uri.toString();
+
+    const newDoc = createMutableDocument(
+      createUri(path.join(ROOT, 'rn-new.ts')),
+      sourceLines,
+      false,
+    );
+    const newEditor = createEditor(newDoc);
+    const newKey = newDoc.uri.toString();
+    vscodeMockState.textDocuments = [oldDoc, newDoc];
+    vscodeMockState.visibleTextEditors = [newEditor];
+
+    emitOpenTextDocument(newDoc);
+    await flushAsyncWork();
+    emitBufferChange(newDoc, dirtyLines, { isDirty: true, contentChanges: [] });
+    await flushAsyncWork();
+
+    emitRenameFiles({ files: [{ oldUri: oldDoc.uri, newUri: newDoc.uri }] });
+    emitCloseTextDocument(oldDoc);
+    vscodeMockState.textDocuments = [newDoc];
+    await flushAsyncWork();
+
+    expect(inspectController(controller).drafts.has(oldKey)).toBe(false);
+    expect(inspectController(controller).drafts.has(newKey)).toBe(true);
+
+    const savedText = dirtyLines.join('\n');
+    setDiskTextByPath({ 'rn-new.ts': savedText });
+    newDoc.isDirty = false;
+    emitWillSaveDocument(newDoc);
+    emitSaveDocument(newDoc);
+    await flushAsyncWork();
+
+    expect(store.marks.has('rn.ts')).toBe(false);
+    const merged = store.marks.get('rn-new.ts') ?? [];
+    expect(merged.map((mark) => [mark.startLine, mark.endLine, mark.state])).toEqual([
+      [3, 3, 'reviewed'],
+      [5, 5, 'question'],
+      [6, 6, 'question'],
+    ]);
+    expect(merged[0]?.id).toBe('m1');
+    expect(merged[1]?.id).toBe('m2');
+    expect(merged[2]?.id).not.toBe('m1');
+    expect(merged[2]?.id).not.toBe('m2');
+    expect(inspectController(controller).drafts.has(newKey)).toBe(false);
+  });
+
+  it('migrates a dirty draft when the old document closes before the rename event', async () => {
+    const store = new FakeStore();
+    const folder = createFolder();
+    const sourceLines = ['l0', 'l1', 'l2', 'l3', 'l4', 'l5', ''];
+    const m1 = createLineMark('m1', 1, 1, sourceLines, 'reviewed');
+    const m2 = createLineMark('m2', 3, 3, sourceLines, 'question');
+    store.marks.set('rn.ts', [m1, m2]);
+    const oldDoc = createMutableDocument(createUri(path.join(ROOT, 'rn.ts')), sourceLines, false);
+    const oldEditor = createEditor(oldDoc);
+    vscodeMockState.workspaceFolders = [folder];
+    vscodeMockState.textDocuments = [oldDoc];
+    vscodeMockState.activeTextEditor = oldEditor;
+    vscodeMockState.visibleTextEditors = [oldEditor];
+    vscodeMockState.findWorkspaceFolder = (uri: { fsPath: string }) =>
+      uri.fsPath.startsWith(ROOT) ? folder : undefined;
+    setDiskTextByPath({ 'rn.ts': sourceLines.join('\n'), 'rn-new.ts': sourceLines.join('\n') });
+    const { controller } = createController(store);
+    emitOpenTextDocument(oldDoc);
+    await flushAsyncWork();
+
+    const dirtyLines = ['// a', '// b', ...sourceLines];
+    emitBufferChange(oldDoc, dirtyLines, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// a\n// b\n')],
+    });
+    await flushAsyncWork();
+    selectEditorLines(oldEditor, 6);
+    await controller.markState('question');
+    const oldKey = oldDoc.uri.toString();
+
+    emitCloseTextDocument(oldDoc);
+    expect(inspectController(controller).drafts.has(oldKey)).toBe(false);
+    expect(inspectController(controller).recentlyClosedDrafts.has(oldKey)).toBe(true);
+
+    const newDoc = createMutableDocument(
+      createUri(path.join(ROOT, 'rn-new.ts')),
+      dirtyLines,
+      true,
+    );
+    const newEditor = createEditor(newDoc);
+    vscodeMockState.textDocuments = [newDoc];
+    vscodeMockState.visibleTextEditors = [newEditor];
+    emitOpenTextDocument(newDoc);
+    await flushAsyncWork();
+    emitRenameFiles({ files: [{ oldUri: oldDoc.uri, newUri: newDoc.uri }] });
+    await flushAsyncWork();
+
+    expect(inspectController(controller).recentlyClosedDrafts.has(oldKey)).toBe(false);
+
+    const savedText = dirtyLines.join('\n');
+    setDiskTextByPath({ 'rn-new.ts': savedText });
+    newDoc.isDirty = false;
+    emitWillSaveDocument(newDoc);
+    emitSaveDocument(newDoc);
+    await flushAsyncWork();
+
+    expect(store.marks.has('rn.ts')).toBe(false);
+    const merged = store.marks.get('rn-new.ts') ?? [];
+    expect(merged.map((mark) => [mark.startLine, mark.endLine, mark.state])).toEqual([
+      [3, 3, 'reviewed'],
+      [5, 5, 'question'],
+      [6, 6, 'question'],
+    ]);
+    expect(merged[0]?.id).toBe('m1');
+    expect(merged[1]?.id).toBe('m2');
+  });
+
+  it('does not restore a closed draft when the same file is reopened without a rename', async () => {
+    const store = new FakeStore();
+    const sourceLines = ['alpha', 'beta', ''];
+    const baselineMark = createLineMark('m1', 0, 0, sourceLines);
+    store.marks.set('reopen.ts', [baselineMark]);
+    const { document, editor, key } = prepareWorkspaceDocument('reopen.ts', sourceLines, false);
+    setDiskText(sourceLines.join('\n'));
+    const { controller } = createController(store);
+    emitOpenTextDocument(document);
+    await flushAsyncWork();
+
+    const dirtyLines = ['// top', ...sourceLines];
+    emitBufferChange(document, dirtyLines, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// top\n')],
+    });
+    await flushAsyncWork();
+    selectEditorLines(editor, 0);
+    await controller.markState('question');
+    expect(inspectController(controller).drafts.has(key)).toBe(true);
+
+    emitCloseTextDocument(document);
+    expect(inspectController(controller).drafts.has(key)).toBe(false);
+    expect(inspectController(controller).recentlyClosedDrafts.has(key)).toBe(true);
+
+    const reopened = createMutableDocument(
+      createUri(path.join(ROOT, 'reopen.ts')),
+      dirtyLines,
+      true,
+    );
+    const reopenedEditor = createEditor(reopened);
+    vscodeMockState.textDocuments = [reopened];
+    vscodeMockState.activeTextEditor = reopenedEditor;
+    vscodeMockState.visibleTextEditors = [reopenedEditor];
+    emitOpenTextDocument(reopened);
+    await flushAsyncWork();
+
+    expect(decorationLineRanges(reopenedEditor, 'reviewed')).toEqual([
+      { startLine: 1, endLine: 1 },
+    ]);
+    expect(decorationLineRanges(reopenedEditor, 'question')).toEqual([]);
+  });
+
+  it('migrates drafts and persisted marks for a directory rename using path prefixes', async () => {
+    const store = new FakeStore();
+    const folder = createFolder();
+    const aSource = ['a0', 'a1', 'a2', ''];
+    const aBaseline = createLineMark('a1-mark', 0, 0, aSource);
+    const bMark = createLineMark('b-mark', 0, 0, ['b0', 'b1', '']);
+    const siblingMark = createLineMark('sibling-mark', 0, 0, ['s0', '']);
+    store.marks.set('src/a.ts', [aBaseline]);
+    store.marks.set('src/b.ts', [bMark]);
+    store.marks.set('src2/a.ts', [siblingMark]);
+    const oldDoc = createMutableDocument(
+      createUri(path.join(ROOT, 'src', 'a.ts')),
+      aSource,
+      false,
+    );
+    const oldEditor = createEditor(oldDoc);
+    vscodeMockState.workspaceFolders = [folder];
+    vscodeMockState.textDocuments = [oldDoc];
+    vscodeMockState.activeTextEditor = oldEditor;
+    vscodeMockState.visibleTextEditors = [oldEditor];
+    vscodeMockState.findWorkspaceFolder = (uri: { fsPath: string }) =>
+      uri.fsPath.startsWith(ROOT) ? folder : undefined;
+    setDiskTextByPath({ 'src/a.ts': aSource.join('\n'), 'src-new/a.ts': aSource.join('\n') });
+    const { controller } = createController(store);
+    emitOpenTextDocument(oldDoc);
+    await flushAsyncWork();
+
+    const dirtyLines = ['// top', ...aSource];
+    emitBufferChange(oldDoc, dirtyLines, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// top\n')],
+    });
+    await flushAsyncWork();
+    selectEditorLines(oldEditor, 0);
+    await controller.markState('question');
+
+    const newDoc = createMutableDocument(
+      createUri(path.join(ROOT, 'src-new', 'a.ts')),
+      dirtyLines,
+      true,
+    );
+    const newEditor = createEditor(newDoc);
+    vscodeMockState.textDocuments = [oldDoc, newDoc];
+    vscodeMockState.visibleTextEditors = [newEditor];
+    emitRenameFiles({
+      files: [
+        {
+          oldUri: createUri(path.join(ROOT, 'src')),
+          newUri: createUri(path.join(ROOT, 'src-new')),
+        },
+      ],
+    });
+    emitCloseTextDocument(oldDoc);
+    vscodeMockState.textDocuments = [newDoc];
+    await flushAsyncWork();
+
+    const savedText = dirtyLines.join('\n');
+    setDiskTextByPath({ 'src-new/a.ts': savedText });
+    newDoc.isDirty = false;
+    emitWillSaveDocument(newDoc);
+    emitSaveDocument(newDoc);
+    await flushAsyncWork();
+
+    expect(store.marks.has('src/a.ts')).toBe(false);
+    expect(store.marks.has('src/b.ts')).toBe(false);
+    expect(store.marks.get('src-new/b.ts')).toEqual([bMark]);
+    expect(store.marks.get('src2/a.ts')).toEqual([siblingMark]);
+    const merged = store.marks.get('src-new/a.ts') ?? [];
+    expect(merged.map((mark) => [mark.startLine, mark.endLine, mark.state])).toEqual([
+      [0, 0, 'question'],
+      [1, 1, 'reviewed'],
+    ]);
+    expect(merged[1]?.id).toBe('a1-mark');
+  });
+
+  it('keeps the migrated draft when store rename finishes after the old document closes', async () => {
+    const store = new FakeStore();
+    const folder = createFolder();
+    const sourceLines = ['alpha', 'beta', ''];
+    const baselineMark = createLineMark('m1', 0, 0, sourceLines);
+    store.marks.set('slow-old.ts', [baselineMark]);
+    const oldDoc = createMutableDocument(
+      createUri(path.join(ROOT, 'slow-old.ts')),
+      sourceLines,
+      false,
+    );
+    const oldEditor = createEditor(oldDoc);
+    vscodeMockState.workspaceFolders = [folder];
+    vscodeMockState.textDocuments = [oldDoc];
+    vscodeMockState.activeTextEditor = oldEditor;
+    vscodeMockState.visibleTextEditors = [oldEditor];
+    vscodeMockState.findWorkspaceFolder = (uri: { fsPath: string }) =>
+      uri.fsPath.startsWith(ROOT) ? folder : undefined;
+    setDiskTextByPath({
+      'slow-old.ts': sourceLines.join('\n'),
+      'slow-new.ts': sourceLines.join('\n'),
+    });
+    const { controller } = createController(store);
+    emitOpenTextDocument(oldDoc);
+    await flushAsyncWork();
+
+    const dirtyLines = ['// top', ...sourceLines];
+    emitBufferChange(oldDoc, dirtyLines, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// top\n')],
+    });
+    await flushAsyncWork();
+    selectEditorLines(oldEditor, 0);
+    await controller.markState('question');
+
+    const newDoc = createMutableDocument(
+      createUri(path.join(ROOT, 'slow-new.ts')),
+      dirtyLines,
+      true,
+    );
+    const newEditor = createEditor(newDoc);
+    const newKey = newDoc.uri.toString();
+    vscodeMockState.textDocuments = [oldDoc, newDoc];
+    vscodeMockState.visibleTextEditors = [newEditor];
+    let releaseRename: (() => void) | undefined;
+    store.renameGate = new Promise<void>((resolve) => {
+      releaseRename = resolve;
+    });
+
+    emitRenameFiles({ files: [{ oldUri: oldDoc.uri, newUri: newDoc.uri }] });
+    emitCloseTextDocument(oldDoc);
+    vscodeMockState.textDocuments = [newDoc];
+    await flushAsyncWork();
+    expect(inspectController(controller).drafts.has(newKey)).toBe(true);
+    expect(store.marks.has('slow-old.ts')).toBe(true);
+
+    releaseRename?.();
+    await flushAsyncWork();
+    const savedText = dirtyLines.join('\n');
+    setDiskTextByPath({ 'slow-new.ts': savedText });
+    newDoc.isDirty = false;
+    emitWillSaveDocument(newDoc);
+    emitSaveDocument(newDoc);
+    await flushAsyncWork();
+
+    expect(store.marks.has('slow-old.ts')).toBe(false);
+    const merged = store.marks.get('slow-new.ts') ?? [];
+    expect(merged.map((mark) => [mark.startLine, mark.endLine, mark.state])).toEqual([
+      [0, 0, 'question'],
+      [1, 1, 'reviewed'],
+    ]);
+    expect(merged[1]?.id).toBe('m1');
+  });
+
+  it('migrates a pending commit entry when the file is renamed', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const store = new FakeStore();
+    const folder = createFolder();
+    const sourceLines = ['alpha', 'beta', ''];
+    const baselineMark = createLineMark('m1', 0, 0, sourceLines);
+    store.marks.set('pending-old.ts', [baselineMark]);
+    const oldDoc = createMutableDocument(
+      createUri(path.join(ROOT, 'pending-old.ts')),
+      sourceLines,
+      false,
+    );
+    const oldEditor = createEditor(oldDoc);
+    vscodeMockState.workspaceFolders = [folder];
+    vscodeMockState.textDocuments = [oldDoc];
+    vscodeMockState.activeTextEditor = oldEditor;
+    vscodeMockState.visibleTextEditors = [oldEditor];
+    vscodeMockState.findWorkspaceFolder = (uri: { fsPath: string }) =>
+      uri.fsPath.startsWith(ROOT) ? folder : undefined;
+    setDiskTextByPath({ 'pending-old.ts': sourceLines.join('\n') });
+    const { controller } = createController(store);
+    emitOpenTextDocument(oldDoc);
+    await flushAsyncWork();
+
+    const dirtyLines = ['// top', ...sourceLines];
+    emitBufferChange(oldDoc, dirtyLines, {
+      isDirty: true,
+      contentChanges: [lineRange(0, 0, '// top\n')],
+    });
+    await flushAsyncWork();
+    selectEditorLines(oldEditor, 0);
+    await controller.markState('question');
+    const savedText = dirtyLines.join('\n');
+    setDiskTextByPath({ 'pending-old.ts': savedText });
+    oldDoc.isDirty = false;
+    store.nextUpdateStatus = 'failed';
+    emitWillSaveDocument(oldDoc);
+    emitSaveDocument(oldDoc);
+    await flushAsyncWork();
+    const oldKey = oldDoc.uri.toString();
+    const newUri = createUri(path.join(ROOT, 'pending-new.ts'));
+    const newKey = newUri.toString();
+    expect(inspectController(controller).pendingCommitDrafts.has(oldKey)).toBe(true);
+
+    setDiskTextByPath({ 'pending-new.ts': savedText });
+    store.nextUpdateStatus = 'written';
+    emitRenameFiles({ files: [{ oldUri: oldDoc.uri, newUri }] });
+    await flushAsyncWork();
+
+    expect(inspectController(controller).pendingCommitDrafts.has(oldKey)).toBe(false);
+    expect(inspectController(controller).pendingCommitDrafts.has(newKey)).toBe(true);
+    expect(store.marks.has('pending-old.ts')).toBe(false);
+    expect(store.marks.get('pending-new.ts')).toEqual([baselineMark]);
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    await flushAsyncWork();
+
+    const merged = store.marks.get('pending-new.ts') ?? [];
+    expect(merged.map((mark) => [mark.startLine, mark.endLine, mark.state])).toEqual([
+      [0, 0, 'question'],
+      [1, 1, 'reviewed'],
+    ]);
+    expect(merged[1]?.id).toBe('m1');
   });
 });

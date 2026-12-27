@@ -22,6 +22,21 @@ export function isPathAtOrUnder(filePath: string, basePath: string): boolean {
   return filePath === basePath || filePath.startsWith(`${basePath}/`);
 }
 
+/** Returns the new path when `relativePath` equals or is nested under `oldRelativePath`. */
+export function mapRelativePathUnderRename(
+  relativePath: string,
+  oldRelativePath: string,
+  newRelativePath: string,
+): string | undefined {
+  if (relativePath === oldRelativePath) {
+    return newRelativePath;
+  }
+  if (relativePath.startsWith(`${oldRelativePath}/`)) {
+    return `${newRelativePath}/${relativePath.slice(oldRelativePath.length + 1)}`;
+  }
+  return undefined;
+}
+
 /**
  * Decides whether stale marks for a source file should be pruned in place after
  * the file changed on disk. Files without marks and marks storage files are
