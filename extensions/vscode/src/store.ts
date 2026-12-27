@@ -63,6 +63,19 @@ export class MarkStore implements vscode.Disposable {
   }
 
   /**
+   * Re-reads the folder's marks file from disk into the cache. Returns true
+   * when the cached marks changed; missing files clear the cache, while
+   * corrupt files keep the previous cache and rely on delayed retries.
+   */
+  async reloadFolder(folder: vscode.WorkspaceFolder): Promise<boolean> {
+    const entry = await this.getLoadedEntry(folder);
+    if (!entry) {
+      return false;
+    }
+    return entry.persistence.reloadIfExternallyChanged();
+  }
+
+  /**
    * Replaces the marks for one file inside a read-modify-write transaction.
    * `mutate` receives the latest marks read from disk; returning an empty array
    * removes the file entry.

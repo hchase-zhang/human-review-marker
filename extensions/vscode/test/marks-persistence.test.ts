@@ -390,6 +390,62 @@ describe('MarksFilePersistence', () => {
     expect(persistence.getMarksForFile('a.ts')).toEqual([newMark]);
   });
 
+  it('reloads external marks file changes and ignores content matching the cache', async () => {
+    const persistence = createPersistence();
+    await persistence.load();
+    const markA = makeMark('a1', 0, 0);
+    await persistence.runTransaction((current) => {
+      current.files['a.ts'] = { marks: [markA] };
+      return current;
+    });
+
+    expect(await persistence.reloadIfExternallyChanged()).toBe(false);
+
+    const markB = makeMark('b1', 1, 1);
+    await writeFile(
+      marksPath,
+      serializeMarksFile({
+        version: 1,
+        files: { 'a.ts': { marks: [markA] }, 'b.ts': { marks: [markB] } },
+      }),
+      'utf8',
+    );
+    expect(await persistence.reloadIfExternallyChanged()).toBe(true);
+    expect(persistence.getMarksForFile('b.ts')).toEqual([markB]);
+
+    const reformatted = JSON.stringify(
+      { version: 1, files: { 'b.ts': { marks: [markB] }, 'a.ts': { marks: [markA] } } },
+      null,
+      2,
+    );
+    await writeFile(marksPath, reformatted, 'utf8');
+    expect(await persistence.reloadIfExternallyChanged()).toBe(false);
+
+    await rm(marksPath);
+    expect(await persistence.reloadIfExternallyChanged()).toBe(true);
+    expect(persistence.getData()).toEqual(createEmptyMarksFile());
+    expect(await persistence.reloadIfExternallyChanged()).toBe(false);
+  });
+
+  it('keeps cached marks when an external reload reads a corrupt file', async () => {
+    const persistence = createPersistence();
+    const savedMark = makeMark('saved', 0, 0);
+    await mkdir(marksDirectory, { recursive: true });
+    await writeFile(
+      marksPath,
+      serializeMarksFile({ version: 1, files: { 'a.ts': { marks: [savedMark] } } }),
+      'utf8',
+    );
+    await persistence.load();
+
+    await writeFile(marksPath, '{corrupt', 'utf8');
+    expect(await persistence.reloadIfExternallyChanged()).toBe(false);
+
+    expect(persistence.getMarksForFile('a.ts')).toEqual([savedMark]);
+    expect(await readFile(marksPath, 'utf8')).toBe('{corrupt');
+    expect(logs.some((line) => line.includes('Failed to read'))).toBe(true);
+  });
+
   it('logs a throwing mutator and keeps the latest on-disk marks in the cache', async () => {
     const persistence = createPersistence();
     const savedMark = makeMark('saved', 0, 0);

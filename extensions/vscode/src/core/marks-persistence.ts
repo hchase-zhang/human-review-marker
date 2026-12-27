@@ -68,6 +68,16 @@ export class MarksFilePersistence {
     return this.enqueueOperation(() => this.refreshFromDiskNow());
   }
 
+  /**
+   * Re-reads the file after an external change notification. Leaves the cache
+   * untouched when the serialized content already matches it, including
+   * events triggered by this process's own writes. Returns true only when the
+   * cached marks changed.
+   */
+  reloadIfExternallyChanged(): Promise<boolean> {
+    return this.enqueueOperation(() => this.reloadIfExternallyChangedNow());
+  }
+
   getMarksForFile(relativePath: string): readonly Mark[] {
     return this.data.files[relativePath]?.marks ?? [];
   }
@@ -117,6 +127,23 @@ export class MarksFilePersistence {
       return false;
     }
     this.clearRetryTimer();
+    this.data = result.data;
+    return true;
+  }
+
+  private async reloadIfExternallyChangedNow(): Promise<boolean> {
+    if (this.disposed) {
+      return false;
+    }
+    const result = await this.readDiskFile();
+    if (result.kind === 'failed') {
+      return false;
+    }
+    this.clearRetryTimer();
+    const content = serializeMarksFile(result.data);
+    if (content === serializeMarksFile(this.data)) {
+      return false;
+    }
     this.data = result.data;
     return true;
   }

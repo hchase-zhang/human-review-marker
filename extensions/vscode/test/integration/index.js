@@ -42,6 +42,16 @@ async function runTests() {
     }
     return fs.promises.readFile(marksPath, 'utf8');
   };
+  const computeLineHash = (text) =>
+    'sha256:' + require('node:crypto').createHash('sha256').update(text, 'utf8').digest('hex');
+  const writeMarksFile = async (files) => {
+    await fs.promises.mkdir(path.dirname(marksPath), { recursive: true });
+    await fs.promises.writeFile(
+      marksPath,
+      `${JSON.stringify({ version: 1, files }, null, 2)}\n`,
+      'utf8',
+    );
+  };
   const waitMarks = (predicate, message) =>
     waitFor(
       async () => {
@@ -256,6 +266,76 @@ async function runTests() {
   await vscode.commands.executeCommand('reviewMarker.markReviewed');
   await sleep(300);
   assert.deepEqual(await readFileMarks(), []);
+
+  // 9b. External marks.json changes update the cache; a draft created from the
+  //     updated cache shifts an externally added mark and commits it on save.
+  const linesBeforeExternalSync = document.getText().split('\n');
+  assert.equal(linesBeforeExternalSync[4], 'const one = 1;');
+  const externalSyncMark = {
+    id: 'external-sync-mark',
+    startLine: 4,
+    endLine: 4,
+    state: 'reviewed',
+    textHash: computeLineHash(linesBeforeExternalSync[4]),
+    markedAt: new Date().toISOString(),
+  };
+  await writeMarksFile({ 'sample.ts': { marks: [externalSyncMark] } });
+  await sleep(700);
+  const rawAfterExternalWrite = await readMarksRaw();
+  await editor.edit((builder) => builder.insert(new vscode.Position(0, 0), '// external sync test\n'));
+  await sleep(300);
+  assert.equal(await readMarksRaw(), rawAfterExternalWrite);
+  await document.save();
+  marks = await waitMarks(
+    (value) =>
+      value.length === 1 &&
+      value[0].id === 'external-sync-mark' &&
+      value[0].startLine === 5 &&
+      value[0].endLine === 5,
+    'external mark shifted through the draft and committed on save',
+  );
+  assert.equal(marks[0].textHash, externalSyncMark.textHash);
+  assert.equal(document.lineAt(5).text, 'const one = 1;');
+  await vscode.commands.executeCommand('reviewMarker.clearFileMarks');
+  await waitMarks((value) => value.length === 0, 'external mark cleared');
+  const rawAfterOwnWrite = await readMarksRaw();
+  await sleep(400);
+  assert.equal(await readMarksRaw(), rawAfterOwnWrite);
+
+  // 9c. External deletion of marks.json while dirty keeps the draft; the
+  //     deleted base mark is not revived on save while local marks are written.
+  const linesBeforeDeleteSync = document.getText().split('\n');
+  const externalDeletedMark = {
+    id: 'external-deleted-mark',
+    startLine: 5,
+    endLine: 5,
+    state: 'reviewed',
+    textHash: computeLineHash(linesBeforeDeleteSync[5]),
+    markedAt: new Date().toISOString(),
+  };
+  await writeMarksFile({ 'sample.ts': { marks: [externalDeletedMark] } });
+  await sleep(700);
+  await editor.edit((builder) => builder.insert(new vscode.Position(0, 0), '// delete sync test\n'));
+  await sleep(200);
+  await fs.promises.rm(marksPath);
+  await sleep(500);
+  assert.equal(await readMarksRaw(), undefined);
+  selectLines(editor, 4, 4);
+  await vscode.commands.executeCommand('reviewMarker.markQuestion');
+  await sleep(300);
+  assert.equal(await readMarksRaw(), undefined);
+  await document.save();
+  marks = await waitMarks(
+    (value) =>
+      value.length === 1 &&
+      value[0].state === 'question' &&
+      value[0].startLine === 4 &&
+      value[0].endLine === 4,
+    'local dirty mark committed after external marks file deletion',
+  );
+  assert.equal(marks[0].textHash, computeLineHash('// inserted top'));
+  await vscode.commands.executeCommand('reviewMarker.clearFileMarks');
+  await waitMarks((value) => value.length === 0, 'marks cleared after external deletion test');
 
   // 10. External changes while the editor is closed: a marked line edited on disk
   //     must not stay marked, whether VS Code reloads the open document or the

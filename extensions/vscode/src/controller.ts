@@ -35,12 +35,18 @@ interface DocumentTarget {
   relativePath: string;
 }
 
+interface FolderWatcher {
+  watcher: vscode.FileSystemWatcher;
+  subscriptions: vscode.Disposable[];
+}
+
 export class ReviewMarkerController implements vscode.Disposable {
   private readonly store: MarkStore;
   private readonly output: vscode.OutputChannel;
   private readonly extensionUri: vscode.Uri;
   private readonly disposables: vscode.Disposable[] = [];
   private readonly drafts = new Map<string, MarkDraft>();
+  private readonly folderWatchers = new Map<string, FolderWatcher>();
   private readonly pendingSaveDocuments = new Set<string>();
   private readonly pendingSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private reviewedDecoration!: vscode.TextEditorDecorationType;
@@ -56,6 +62,9 @@ export class ReviewMarkerController implements vscode.Disposable {
   }
 
   async initialize(): Promise<void> {
+    for (const folder of vscode.workspace.workspaceFolders ?? []) {
+      this.ensureFolderWatcher(folder);
+    }
     for (const document of vscode.workspace.textDocuments) {
       await this.reconcileDocumentState(document);
       await this.validateDocument(document);
@@ -186,6 +195,13 @@ export class ReviewMarkerController implements vscode.Disposable {
     for (const documentKey of [...this.pendingSaveDocuments]) {
       this.clearPendingSave(documentKey);
     }
+    for (const watcherEntry of this.folderWatchers.values()) {
+      watcherEntry.watcher.dispose();
+      for (const subscription of watcherEntry.subscriptions) {
+        subscription.dispose();
+      }
+    }
+    this.folderWatchers.clear();
     for (const disposable of this.disposables) {
       disposable.dispose();
     }
@@ -198,6 +214,16 @@ export class ReviewMarkerController implements vscode.Disposable {
     this.disposables.push(
       vscode.window.onDidChangeActiveTextEditor(() => this.renderVisibleEditors()),
       vscode.window.onDidChangeVisibleTextEditors(() => this.renderVisibleEditors()),
+      vscode.window.onDidChangeWindowState((state) => {
+        if (!state.focused) {
+          return;
+        }
+        void this.runSafely('focus refresh', async () => {
+          const folders = vscode.workspace.workspaceFolders ?? [];
+          await Promise.all(folders.map((folder) => this.store.reloadFolder(folder)));
+          this.renderVisibleEditors();
+        });
+      }),
       vscode.workspace.onDidChangeConfiguration((event) => {
         if (!event.affectsConfiguration('reviewMarker')) {
           return;
@@ -250,15 +276,54 @@ export class ReviewMarkerController implements vscode.Disposable {
   }
 
   private async handleWorkspaceFoldersChanged(event: vscode.WorkspaceFoldersChangeEvent): Promise<void> {
+    for (const folder of event.removed) {
+      this.removeFolderWatcher(folder);
+    }
     this.store.removeFolders(event.removed);
     for (const folder of event.added) {
       await this.store.ensureFolderLoaded(folder);
+      this.ensureFolderWatcher(folder);
     }
     for (const document of vscode.workspace.textDocuments) {
       await this.reconcileDocumentState(document);
       await this.validateDocument(document);
     }
     this.renderVisibleEditors();
+  }
+
+  private ensureFolderWatcher(folder: vscode.WorkspaceFolder): void {
+    const key = folder.uri.toString();
+    if (this.folderWatchers.has(key)) {
+      return;
+    }
+    const watcher = vscode.workspace.createFileSystemWatcher(
+      new vscode.RelativePattern(folder, MARKS_FILE_RELATIVE_PATH),
+    );
+    const reload = () => {
+      void this.runSafely('external marks change', async () => {
+        await this.store.reloadFolder(folder);
+        this.renderVisibleEditors();
+      });
+    };
+    const subscriptions = [
+      watcher.onDidCreate(reload),
+      watcher.onDidChange(reload),
+      watcher.onDidDelete(reload),
+    ];
+    this.folderWatchers.set(key, { watcher, subscriptions });
+  }
+
+  private removeFolderWatcher(folder: vscode.WorkspaceFolder): void {
+    const key = folder.uri.toString();
+    const watcherEntry = this.folderWatchers.get(key);
+    if (!watcherEntry) {
+      return;
+    }
+    this.folderWatchers.delete(key);
+    watcherEntry.watcher.dispose();
+    for (const subscription of watcherEntry.subscriptions) {
+      subscription.dispose();
+    }
   }
 
   private handleDocumentChanged(event: vscode.TextDocumentChangeEvent): void {
