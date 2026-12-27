@@ -8,7 +8,7 @@ import {
   markRangeInDraft,
 } from '../src/core/draft';
 import type { MarkDraft } from '../src/core/draft';
-import { applyMarkState } from '../src/core/marks';
+import { applyMarkState, clearMarksInRange } from '../src/core/marks';
 import type { MarkOperationContext } from '../src/core/marks';
 import { mergeMarksOnSave } from '../src/core/save-merge';
 import type { Mark } from '../src/core/types';
@@ -138,13 +138,14 @@ describe('mergeMarksOnSave', () => {
 
   it('keeps new ids produced when clearing part of a baseline mark while dirty', () => {
     const baseline = applyMarkState([], LINES, 1, 4, 'reviewed', context());
-    const splitDraft = clearRangeInDraft(createMarkDraft(baseline), LINES, 2, 2, () => 'split');
+    let nextId = 0;
+    const splitDraft = clearRangeInDraft(createMarkDraft(baseline), LINES, 2, 2, () => `split-${++nextId}`);
 
     const merged = mergeMarksOnSave(baseline, splitDraft, LINES);
 
     expect(merged).toEqual([
-      expect.objectContaining({ id: 'm1', startLine: 1, endLine: 1 }),
-      expect.objectContaining({ id: 'split', startLine: 3, endLine: 4 }),
+      expect.objectContaining({ id: 'split-1', startLine: 1, endLine: 1 }),
+      expect.objectContaining({ id: 'split-2', startLine: 3, endLine: 4 }),
     ]);
   });
 
@@ -164,6 +165,79 @@ describe('mergeMarksOnSave', () => {
         textHash: hashMarkedLines(LINES, 2, 3),
       }),
     ]);
+  });
+
+  it('does not revive a block partially cleared by another IDE while the draft still holds it', () => {
+    const baseline = applyMarkState([], LINES, 1, 4, 'reviewed', context());
+    const draft = createMarkDraft(baseline);
+    const clearedElsewhere = clearMarksInRange(baseline, LINES, 2, 4, () => 'clear-piece-id');
+
+    const merged = mergeMarksOnSave(clearedElsewhere, draft, LINES);
+
+    expect(merged).toEqual([
+      expect.objectContaining({
+        id: 'clear-piece-id',
+        startLine: 1,
+        endLine: 1,
+        state: 'reviewed',
+        textHash: hashMarkedLines(LINES, 1, 1),
+      }),
+    ]);
+    expect(merged.some((mark) => mark.id === 'm1')).toBe(false);
+    expect(merged.some((mark) => mark.startLine <= 2 && mark.endLine >= 2)).toBe(false);
+  });
+
+  it('keeps other-IDE question marks and does not revive the old reviewed range after a partial state change', () => {
+    const baseline = applyMarkState([], LINES, 1, 4, 'reviewed', context());
+    const draft = createMarkDraft(baseline);
+    const changedElsewhere = applyMarkState(baseline, LINES, 3, 3, 'question', context(50));
+
+    const merged = mergeMarksOnSave(changedElsewhere, draft, LINES);
+
+    expect(merged.map((mark) => [mark.startLine, mark.endLine, mark.state])).toEqual([
+      [1, 2, 'reviewed'],
+      [3, 3, 'question'],
+      [4, 4, 'reviewed'],
+    ]);
+    expect(merged).toEqual(changedElsewhere);
+  });
+
+  it('keeps local shifts for a block untouched by other IDEs', () => {
+    const baseline = applyMarkState([], LINES, 1, 2, 'reviewed', context());
+    const shiftedLines = ['inserted', ...LINES];
+    const draft = createMarkDraftWithChanges(
+      baseline,
+      [{ startLine: 0, startCharacter: 0, endLine: 0, endCharacter: 0, text: 'inserted\n' }],
+      shiftedLines,
+    );
+
+    const merged = mergeMarksOnSave(baseline, draft, shiftedLines);
+
+    expect(merged).toEqual([
+      {
+        id: 'm1',
+        startLine: 2,
+        endLine: 3,
+        state: 'reviewed',
+        textHash: hashMarkedLines(shiftedLines, 2, 3),
+        markedAt: '2026-12-27T10:00:00.000Z',
+      },
+    ]);
+  });
+
+  it('writes both fresh pieces after clearing part of a baseline mark locally', () => {
+    const baseline = applyMarkState([], LINES, 1, 4, 'reviewed', context());
+    let nextId = 0;
+    const draft = clearRangeInDraft(createMarkDraft(baseline), LINES, 2, 2, () => `piece-${++nextId}`);
+
+    const merged = mergeMarksOnSave(baseline, draft, LINES);
+
+    expect(merged).toEqual([
+      expect.objectContaining({ id: 'piece-1', startLine: 1, endLine: 1, state: 'reviewed' }),
+      expect.objectContaining({ id: 'piece-2', startLine: 3, endLine: 4, state: 'reviewed' }),
+    ]);
+    expect(merged.some((mark) => mark.id === 'm1')).toBe(false);
+    expect(merged.some((mark) => mark.startLine <= 2 && mark.endLine >= 2)).toBe(false);
   });
 });
 

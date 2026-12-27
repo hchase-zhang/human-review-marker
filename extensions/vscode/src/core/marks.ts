@@ -85,9 +85,10 @@ interface CroppedMarks {
 
 /**
  * Crop every mark intersecting [startLine, endLine] so that the range itself
- * becomes unmarked. Marks completely outside the range are cloned unchanged.
- * When a mark spans both sides of the range it is split into two marks with
- * distinct ids; each cropped piece gets a fresh hash for its new range.
+ * becomes unmarked. Marks completely outside the range are cloned unchanged and
+ * keep their original id. Any piece that survives cropping is a new mark block
+ * with a fresh id and a fresh hash for its new range; a mark spanning both
+ * sides of the range is split into two marks with distinct fresh ids.
  */
 function cropMarksAroundRange(
   marks: readonly Mark[],
@@ -113,6 +114,7 @@ function cropMarksAroundRange(
       const leftEnd = startLine - 1;
       pieces.push({
         ...mark,
+        id: newId(),
         endLine: leftEnd,
         textHash: hashMarkedLines(lines, mark.startLine, leftEnd),
       });
@@ -122,7 +124,7 @@ function cropMarksAroundRange(
       const rightStart = endLine + 1;
       pieces.push({
         ...mark,
-        id: hasLeftPiece ? newId() : mark.id,
+        id: newId(),
         startLine: rightStart,
         textHash: hashMarkedLines(lines, rightStart, mark.endLine),
       });
@@ -191,9 +193,9 @@ export function applyMarkState(
  *
  * Stale marks (whose recorded text hash no longer matches `lines`) are dropped
  * before applying the change. Marks fully inside the range are deleted; marks
- * extending outside are cropped. A mark spanning the cleared range is split
- * into two marks with distinct ids. Ranges with no intersecting marks return
- * the remaining valid marks unchanged.
+ * extending outside are cropped and both surviving pieces get fresh ids. A
+ * mark spanning the cleared range is split into two marks with distinct ids.
+ * Ranges with no intersecting marks return the remaining valid marks unchanged.
  */
 export function clearMarksInRange(
   marks: readonly Mark[],

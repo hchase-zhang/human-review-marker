@@ -157,12 +157,15 @@ describe('markRangeInDraft', () => {
     const updated = markRangeInDraft(draft, LINES, 2, 3, 'question', context(10));
 
     expect(updated.marks).toEqual([
-      expect.objectContaining({ id: 'm1', startLine: 1, endLine: 1, state: 'reviewed' }),
-      expect.objectContaining({ id: 'm11', startLine: 2, endLine: 3, state: 'question' }),
-      expect.objectContaining({ id: 'm10', startLine: 4, endLine: 4, state: 'reviewed' }),
+      expect.objectContaining({ startLine: 1, endLine: 1, state: 'reviewed' }),
+      expect.objectContaining({ startLine: 2, endLine: 3, state: 'question' }),
+      expect.objectContaining({ startLine: 4, endLine: 4, state: 'reviewed' }),
     ]);
+    const survivingIds = updated.marks.map((mark) => mark.id);
+    expect(survivingIds.every((id) => id !== 'm1')).toBe(true);
+    expect(new Set(survivingIds).size).toBe(3);
     expect([...updated.baseIds]).toEqual(['m1']);
-    expect([...updated.localIds].sort()).toEqual(['m10', 'm11']);
+    expect([...updated.localIds].sort()).toEqual(['m10', 'm11', 'm12']);
   });
 
   it('does not add local ids when the marked range is already covered by the same state', () => {
@@ -177,18 +180,19 @@ describe('markRangeInDraft', () => {
 });
 
 describe('clearRangeInDraft', () => {
-  it('records the id of the right piece created when splitting a baseline mark', () => {
+  it('assigns fresh local ids to both surviving pieces when splitting a baseline mark', () => {
     const baseline = applyMarkState([], LINES, 1, 4, 'reviewed', context());
     const draft = createMarkDraft(baseline);
 
     const updated = clearRangeInDraft(draft, LINES, 2, 2, idGenerator(10));
 
     expect(updated.marks).toEqual([
-      expect.objectContaining({ id: 'm1', startLine: 1, endLine: 1 }),
-      expect.objectContaining({ id: 'c10', startLine: 3, endLine: 4 }),
+      expect.objectContaining({ id: 'c10', startLine: 1, endLine: 1 }),
+      expect.objectContaining({ id: 'c11', startLine: 3, endLine: 4 }),
     ]);
+    expect(updated.marks.every((mark) => mark.id !== 'm1')).toBe(true);
     expect([...updated.baseIds]).toEqual(['m1']);
-    expect([...updated.localIds]).toEqual(['c10']);
+    expect([...updated.localIds].sort()).toEqual(['c10', 'c11']);
   });
 
   it('removes a local mark without touching baseIds', () => {

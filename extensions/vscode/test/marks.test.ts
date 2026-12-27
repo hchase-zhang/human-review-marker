@@ -71,7 +71,7 @@ describe('applyMarkState', () => {
 
     expect(updated).toEqual([
       {
-        id: 'm1',
+        id: 'm10',
         startLine: 2,
         endLine: 3,
         state: 'reviewed',
@@ -79,7 +79,7 @@ describe('applyMarkState', () => {
         markedAt: '2026-12-24T10:00:00.000Z',
       },
       {
-        id: 'm10',
+        id: 'm11',
         startLine: 4,
         endLine: 6,
         state: 'reviewed',
@@ -122,7 +122,7 @@ describe('applyMarkState', () => {
 
     expect(updated).toEqual([
       {
-        id: 'm1',
+        id: 'm10',
         startLine: 2,
         endLine: 2,
         state: 'reviewed',
@@ -130,7 +130,7 @@ describe('applyMarkState', () => {
         markedAt: '2026-12-24T10:00:00.000Z',
       },
       {
-        id: 'm10',
+        id: 'm11',
         startLine: 3,
         endLine: 6,
         state: 'question',
@@ -201,7 +201,7 @@ describe('clearMarksInRange', () => {
 
     expect(updated).toEqual([
       {
-        id: 'm1',
+        id: 'c10',
         startLine: 2,
         endLine: 3,
         state: 'reviewed',
@@ -209,7 +209,7 @@ describe('clearMarksInRange', () => {
         markedAt: '2026-12-24T10:00:00.000Z',
       },
       {
-        id: 'c10',
+        id: 'c11',
         startLine: 6,
         endLine: 6,
         state: 'reviewed',
@@ -225,7 +225,7 @@ describe('clearMarksInRange', () => {
 
     expect(updated).toEqual([
       {
-        id: 'm1',
+        id: 'c1',
         startLine: 4,
         endLine: 6,
         state: 'reviewed',
@@ -241,7 +241,7 @@ describe('clearMarksInRange', () => {
 
     expect(updated).toEqual([
       {
-        id: 'm1',
+        id: 'c1',
         startLine: 2,
         endLine: 4,
         state: 'reviewed',
@@ -256,8 +256,8 @@ describe('clearMarksInRange', () => {
     const updated = clearMarksInRange(marked, LINES, 3, 3, idGenerator(10));
 
     expect(updated).toEqual([
-      expect.objectContaining({ id: 'm1', startLine: 2, endLine: 2, state: 'question' }),
-      expect.objectContaining({ id: 'c10', startLine: 4, endLine: 4, state: 'question' }),
+      expect.objectContaining({ id: 'c10', startLine: 2, endLine: 2, state: 'question' }),
+      expect.objectContaining({ id: 'c11', startLine: 4, endLine: 4, state: 'question' }),
     ]);
   });
 
@@ -277,7 +277,7 @@ describe('clearMarksInRange', () => {
 
     expect(updated).toEqual([
       {
-        id: 'm1',
+        id: 'c20',
         startLine: 2,
         endLine: 2,
         state: 'reviewed',
@@ -285,7 +285,7 @@ describe('clearMarksInRange', () => {
         markedAt: '2026-12-24T10:00:00.000Z',
       },
       {
-        id: 'm10',
+        id: 'c21',
         startLine: 7,
         endLine: 8,
         state: 'question',
