@@ -63,9 +63,12 @@ async function runTests() {
     );
   };
   const undoUntilClean = async (targetDocument) => {
-    for (let attempt = 0; attempt < 20 && targetDocument.isDirty; attempt += 1) {
+    for (let attempt = 0; attempt < 10 && targetDocument.isDirty; attempt += 1) {
       await vscode.commands.executeCommand('undo');
-      await sleep(50);
+      const deadline = Date.now() + 800;
+      while (targetDocument.isDirty && Date.now() < deadline) {
+        await sleep(25);
+      }
     }
     assert.equal(targetDocument.isDirty, false, 'document should return to clean state after undo');
   };
@@ -164,7 +167,8 @@ async function runTests() {
   await vscode.commands.executeCommand('reviewMarker.clearFileMarks');
   await waitMarks((value) => value.length === 0, 'clean clear all still persists to disk');
 
-  // 4. Inserting a line at the top while dirty leaves marks.json unchanged.
+  // 4. A dirty insertion above a mark is not written until save; saving commits
+  //    the shifted draft mark.
   selectLines(editor, 2, 2);
   await vscode.commands.executeCommand('reviewMarker.markReviewed');
   marks = await waitMarks(
@@ -176,66 +180,76 @@ async function runTests() {
   await editor.edit((builder) => builder.insert(new vscode.Position(0, 0), '// inserted top\n'));
   await sleep(300);
   assert.equal(await readMarksRaw(), rawBeforeInsert);
-  await undoUntilClean(document);
-  await sleep(100);
-  assert.equal(await readMarksRaw(), rawBeforeInsert);
-  assert.equal(document.lineAt(2).text, 'const two = 2;');
-  marks = await readFileMarks();
-  assert.equal(marks.length, 1);
+  await document.save();
+  marks = await waitMarks(
+    (value) => value.length === 1 && value[0].startLine === 3 && value[0].endLine === 3,
+    'draft shift committed on save',
+  );
   assert.equal(marks[0].textHash, originalHash);
+  assert.equal(document.lineAt(3).text, 'const two = 2;');
+  assert.equal(document.isDirty, false);
 
-  // 5. Editing a marked line is invalidated only in the draft while dirty.
-  await editor.edit((builder) => builder.replace(document.lineAt(2).range, 'const two = 22;'));
+  // 5. Editing a marked line invalidates it in the draft; save commits the
+  //    removal, and undoing the saved text must not revive the removed mark.
+  const rawBeforeEdit = await readMarksRaw();
+  await editor.edit((builder) => builder.replace(document.lineAt(3).range, 'const two = 22;'));
   await sleep(300);
-  assert.equal(await readMarksRaw(), rawBeforeInsert);
-  await undoUntilClean(document);
-  await sleep(100);
-  assert.equal(await readMarksRaw(), rawBeforeInsert);
-  assert.equal(document.lineAt(2).text, 'const two = 2;');
+  assert.equal(await readMarksRaw(), rawBeforeEdit);
+  await document.save();
+  marks = await waitMarks((value) => value.length === 0, 'stale mark removed on save');
+  assert.deepEqual(marks, []);
+  assert.equal(document.isDirty, false);
+  await vscode.commands.executeCommand('undo');
+  await waitFor(() => document.isDirty, 'undo makes the document dirty again');
+  assert.equal(document.isDirty, true);
+  assert.deepEqual(await readFileMarks(), []);
+  assert.equal(document.lineAt(3).text, 'const two = 2;');
+  await document.save();
+  await sleep(300);
+  assert.deepEqual(await readFileMarks(), []);
+  assert.equal(document.lineAt(3).text, 'const two = 2;');
 
-  // 6. Multiple dirty edits in one batch above the mark do not write marks.json.
-  await vscode.commands.executeCommand('reviewMarker.clearFileMarks');
-  await waitMarks((value) => value.length === 0, 'marks cleared before batched edit test');
+  // 6. Multiple dirty insertions above a mark shift it on save.
   selectLines(editor, 1, 2);
   await vscode.commands.executeCommand('reviewMarker.markReviewed');
-  await waitMarks(
+  const batchBaseline = await waitMarks(
     (value) => value.length === 1 && value[0].startLine === 1 && value[0].endLine === 2,
     'mark lines 1-2 saved',
   );
+  const markHashBeforeBatch = batchBaseline[0].textHash;
   const rawBeforeBatch = await readMarksRaw();
-  await editor.edit((builder) => {
-    builder.insert(new vscode.Position(0, 0), '// A\n');
-    builder.insert(new vscode.Position(1, 0), '// B\n');
-  });
+  await editor.edit((builder) => builder.insert(new vscode.Position(0, 0), '// A\n// B\n'));
   await sleep(300);
   assert.equal(await readMarksRaw(), rawBeforeBatch);
-  await undoUntilClean(document);
-  await sleep(100);
-  assert.equal(await readMarksRaw(), rawBeforeBatch);
-  assert.equal(document.lineAt(1).text, 'const one = 1;');
-  assert.equal(document.lineAt(2).text, 'const two = 2;');
+  await document.save();
+  marks = await waitMarks(
+    (value) => value.length === 1 && value[0].startLine === 3 && value[0].endLine === 4,
+    'mark shifted by two lines on save',
+  );
+  assert.equal(marks[0].textHash, markHashBeforeBatch);
+  assert.equal(document.lineAt(3).text, 'const zero = 0;');
+  assert.equal(document.lineAt(4).text, 'const one = 1;');
+  assert.equal(marks[0].state, 'reviewed');
 
   // 7. Clear all marks in the file while clean persists.
   await vscode.commands.executeCommand('reviewMarker.clearFileMarks');
   marks = await waitMarks((value) => value.length === 0, 'all marks cleared');
   assert.deepEqual(marks, []);
 
-  // 8. Question marks are invalidated only in the draft on dirty edits.
-  selectLines(editor, 2, 2);
+  // 8. Question marks are invalidated in the draft on dirty edits and removed on save.
+  selectLines(editor, 3, 3);
   await vscode.commands.executeCommand('reviewMarker.markQuestion');
   await waitMarks(
-    (value) => value.length === 1 && value[0].state === 'question' && value[0].startLine === 2,
+    (value) => value.length === 1 && value[0].state === 'question' && value[0].startLine === 3,
     'question mark saved',
   );
   const rawBeforeQuestionEdit = await readMarksRaw();
-  await editor.edit((builder) => builder.replace(document.lineAt(2).range, '// B changed'));
+  await editor.edit((builder) => builder.replace(document.lineAt(3).range, 'const zero = 999;'));
   await sleep(300);
   assert.equal(await readMarksRaw(), rawBeforeQuestionEdit);
-  await undoUntilClean(document);
-  await sleep(100);
-  assert.equal(await readMarksRaw(), rawBeforeQuestionEdit);
-  await vscode.commands.executeCommand('reviewMarker.clearFileMarks');
-  await waitMarks((value) => value.length === 0, 'question mark cleared before empty selection test');
+  await document.save();
+  marks = await waitMarks((value) => value.length === 0, 'question mark removed on save');
+  assert.deepEqual(marks, []);
 
   // 9. Empty selection does nothing.
   editor.selection = new vscode.Selection(0, 0, 0, 0);

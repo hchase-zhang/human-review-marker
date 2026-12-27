@@ -26,3 +26,8 @@ export function resolveDocumentState(
     ? 'clean'
     : 'dirty';
 }
+
+/** Splits source file text into the same line array an editor document exposes. */
+export function splitSourceTextLines(sourceText: string): string[] {
+  return normalizeTextForComparison(sourceText).split('\n');
+}

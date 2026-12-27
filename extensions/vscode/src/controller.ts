@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import * as vscode from 'vscode';
 import type { TextChange } from './core/changes';
-import { resolveDocumentState } from './core/document-state';
+import { resolveDocumentState, splitSourceTextLines } from './core/document-state';
 import {
   applyDraftChanges,
   clearAllInDraft,
@@ -13,6 +13,7 @@ import {
 } from './core/draft';
 import type { MarkDraft } from './core/draft';
 import { applyMarkState, clearMarksInRange, validateMarksAgainstLines } from './core/marks';
+import { mergeMarksOnSave } from './core/save-merge';
 import { selectionToLineRange } from './core/selection';
 import { MARKS_FILE_RELATIVE_PATH } from './core/types';
 import type { MarkState } from './core/types';
@@ -21,6 +22,7 @@ import type { MarkStore } from './store';
 
 const REVIEWED_COLOR_DEFAULT = 'rgba(46, 160, 67, 0.18)';
 const QUESTION_COLOR_DEFAULT = 'rgba(210, 153, 34, 0.22)';
+const PENDING_SAVE_TIMEOUT_MILLISECONDS = 5000;
 
 export interface ReviewMarkerControllerOptions {
   extensionUri: vscode.Uri;
@@ -39,6 +41,8 @@ export class ReviewMarkerController implements vscode.Disposable {
   private readonly extensionUri: vscode.Uri;
   private readonly disposables: vscode.Disposable[] = [];
   private readonly drafts = new Map<string, MarkDraft>();
+  private readonly pendingSaveDocuments = new Set<string>();
+  private readonly pendingSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private reviewedDecoration!: vscode.TextEditorDecorationType;
   private questionDecoration!: vscode.TextEditorDecorationType;
   private disposed = false;
@@ -179,6 +183,9 @@ export class ReviewMarkerController implements vscode.Disposable {
     }
     this.disposed = true;
     this.drafts.clear();
+    for (const documentKey of [...this.pendingSaveDocuments]) {
+      this.clearPendingSave(documentKey);
+    }
     for (const disposable of this.disposables) {
       disposable.dispose();
     }
@@ -206,15 +213,21 @@ export class ReviewMarkerController implements vscode.Disposable {
         });
       }),
       vscode.workspace.onDidCloseTextDocument((document) => {
-        this.drafts.delete(document.uri.toString());
+        const documentKey = document.uri.toString();
+        this.drafts.delete(documentKey);
+        this.clearPendingSave(documentKey);
       }),
       vscode.workspace.onDidChangeTextDocument((event) => this.handleDocumentChanged(event)),
+      vscode.workspace.onWillSaveTextDocument((event) => {
+        this.markPendingSave(event.document.uri.toString());
+      }),
       vscode.workspace.onDidSaveTextDocument((document) => {
-        void this.runSafely('save check', async () => {
-          if (this.resolveDocument(document) && (await this.isDocumentInCleanState(document))) {
-            this.drafts.delete(document.uri.toString());
+        void this.runSafely('save commit', async () => {
+          try {
+            await this.commitDraftOnSave(document);
+          } finally {
+            this.clearPendingSave(document.uri.toString());
           }
-          await this.validateDocument(document);
           this.renderVisibleEditors();
         });
       }),
@@ -301,6 +314,66 @@ export class ReviewMarkerController implements vscode.Disposable {
     this.drafts.set(key, createMarkDraftWithChanges(baseline, changes, linesAfter));
   }
 
+  private markPendingSave(documentKey: string): void {
+    this.pendingSaveDocuments.add(documentKey);
+    const existingTimer = this.pendingSaveTimers.get(documentKey);
+    if (existingTimer) {
+      clearTimeout(existingTimer);
+    }
+    const timer = setTimeout(() => {
+      this.pendingSaveDocuments.delete(documentKey);
+      this.pendingSaveTimers.delete(documentKey);
+    }, PENDING_SAVE_TIMEOUT_MILLISECONDS);
+    timer.unref?.();
+    this.pendingSaveTimers.set(documentKey, timer);
+  }
+
+  private clearPendingSave(documentKey: string): void {
+    this.pendingSaveDocuments.delete(documentKey);
+    const timer = this.pendingSaveTimers.get(documentKey);
+    if (timer) {
+      clearTimeout(timer);
+      this.pendingSaveTimers.delete(documentKey);
+    }
+  }
+
+  private async commitDraftOnSave(document: vscode.TextDocument): Promise<void> {
+    const target = this.resolveDocument(document);
+    if (!target) {
+      return;
+    }
+    const key = document.uri.toString();
+    if (!this.drafts.has(key)) {
+      return;
+    }
+    await this.store.ensureFolderLoaded(target.folder);
+    const sourceText = await this.readSourceFileText(document);
+    if (sourceText === undefined) {
+      return;
+    }
+    if (resolveDocumentState(document.isDirty, document.getText(), sourceText) !== 'clean') {
+      return;
+    }
+    const draft = this.drafts.get(key);
+    if (!draft) {
+      return;
+    }
+    const savedLines = splitSourceTextLines(sourceText);
+    const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) =>
+      mergeMarksOnSave(current, draft, savedLines),
+    );
+    if (status === 'failed') {
+      this.output.appendLine(
+        `[review] Failed to commit mark draft for ${target.relativePath}; keeping the draft.`,
+      );
+      return;
+    }
+    if (this.drafts.get(key) === draft) {
+      this.drafts.delete(key);
+    }
+    await this.reconcileDocumentState(document);
+  }
+
   private async reconcileDocumentState(document: vscode.TextDocument): Promise<void> {
     const target = this.resolveDocument(document);
     if (!target) {
@@ -320,7 +393,9 @@ export class ReviewMarkerController implements vscode.Disposable {
     }
     const state = resolveDocumentState(document.isDirty, document.getText(), sourceText);
     if (state === 'clean') {
-      this.drafts.delete(key);
+      if (!this.pendingSaveDocuments.has(key)) {
+        this.drafts.delete(key);
+      }
       return;
     }
     if (!this.drafts.has(key)) {
@@ -365,6 +440,9 @@ export class ReviewMarkerController implements vscode.Disposable {
   private async validateDocument(document: vscode.TextDocument): Promise<void> {
     const target = this.resolveDocument(document);
     if (!target) {
+      return;
+    }
+    if (this.pendingSaveDocuments.has(document.uri.toString())) {
       return;
     }
     const lines = getDocumentLines(document);

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   normalizeTextForComparison,
   resolveDocumentState,
+  splitSourceTextLines,
 } from '../src/core/document-state';
 
 describe('resolveDocumentState', () => {
@@ -37,5 +38,13 @@ describe('resolveDocumentState', () => {
 describe('normalizeTextForComparison', () => {
   it('strips only a leading byte order mark', () => {
     expect(normalizeTextForComparison('\uFEFFa\r\nb\rc\uFEFF')).toBe('a\nb\nc\uFEFF');
+  });
+});
+
+describe('splitSourceTextLines', () => {
+  it('splits normalized source text into editor-style lines', () => {
+    expect(splitSourceTextLines('\uFEFFa\r\nb\rc\n')).toEqual(['a', 'b', 'c', '']);
+    expect(splitSourceTextLines('single')).toEqual(['single']);
+    expect(splitSourceTextLines('')).toEqual(['']);
   });
 });
