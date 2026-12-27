@@ -20,11 +20,11 @@ AI 写代码越来越快，推送前的认真审阅因此变得愈发重要。Hu
 - **本地安装（VS Code）**：从源码构建安装包（见[开发](#开发)），然后执行：
 
   ```powershell
-  code --install-extension .\human-review-marker-0.1.0.vsix
+  code --install-extension .\human-review-marker-0.2.0.vsix
   ```
 
   也可以在 VS Code 中通过 **Extensions** → `...` → **Install from VSIX...** 安装。
-- **CodeBuddy、Cursor、Trae、VSCodium、Windsurf 等 VS Code 系 IDE**：使用同一份 VSIX，通过 **Install from VSIX...** 安装，或使用对应 IDE 的命令行（例如 `buddycn --install-extension .\human-review-marker-0.1.0.vsix`）。
+- **CodeBuddy、Cursor、Trae、VSCodium、Windsurf 等 VS Code 系 IDE**：使用同一份 VSIX，通过 **Install from VSIX...** 安装，或使用对应 IDE 的命令行（例如 `buddycn --install-extension .\human-review-marker-0.2.0.vsix`）。
 
 ## 使用方法
 
@@ -157,7 +157,7 @@ npm run package           # 生产构建并生成 VSIX 安装包
 
 - `npm run test:integration` 会用临时 profile 和工作区启动本机 VS Code，验证命令、持久化与同步行为，然后退出。如果 VS Code 不在标准安装位置，可设置 `VSCODE_EXE`。
 - 在 VS Code 中调试：把 `extensions/vscode` 作为工作区打开，按 **F5**（会以 `--profile-temp` 启动 Extension Development Host）。
-- 打包时通过 `vscode:prepublish` 执行 `npm run build`（类型检查 + 压缩打包），在 `extensions/vscode/` 生成 `human-review-marker-0.1.0.vsix`。
+- 打包时通过 `vscode:prepublish` 执行 `npm run build`（类型检查 + 压缩打包），在 `extensions/vscode/` 生成 `human-review-marker-0.2.0.vsix`。
 
 ## 隐私
 

@@ -24,14 +24,14 @@ Trae, VSCodium, and Windsurf.
   [Development](#development)), then run:
 
   ```powershell
-  code --install-extension .\human-review-marker-0.1.0.vsix
+  code --install-extension .\human-review-marker-0.2.0.vsix
   ```
 
   Or use **Extensions** → `...` → **Install from VSIX...**.
 - **CodeBuddy, Cursor, Trae, VSCodium, Windsurf, and other VS Code-based IDEs:**
   install the same VSIX via **Install from VSIX...**, or use the IDE's CLI if
   available (for example,
-  `buddycn --install-extension .\human-review-marker-0.1.0.vsix`).
+  `buddycn --install-extension .\human-review-marker-0.2.0.vsix`).
 
 ## Usage
 
@@ -201,7 +201,7 @@ npm run package           # production build + VSIX package
 - Debug in VS Code: open `extensions/vscode` as the workspace folder and press
   **F5** (launches an Extension Development Host with `--profile-temp`).
 - Packaging runs `npm run build` (typecheck + minified bundle) via
-  `vscode:prepublish` and writes `human-review-marker-0.1.0.vsix` to
+  `vscode:prepublish` and writes `human-review-marker-0.2.0.vsix` to
   `extensions/vscode/`.
 
 ## Privacy
