@@ -1,32 +1,17 @@
+import * as path from 'node:path';
 import { TextDecoder, TextEncoder } from 'node:util';
 import * as vscode from 'vscode';
-import { createEmptyMarksFile, parseMarksFile, serializeMarksFile } from './core/schema';
-import { MARKS_DIRECTORY, MARKS_FILE_RELATIVE_PATH } from './core/types';
-import type { Mark, MarksFile } from './core/types';
+import { MarksFilePersistence } from './core/marks-persistence';
+import type { MarksStorageAdapter, MarksTransactionStatus } from './core/marks-persistence';
+import { MARKS_DIRECTORY } from './core/types';
+import type { FileMarks, Mark } from './core/types';
 import { isFileNotFound, workspaceRelativePath } from './paths';
 
-const SAVE_DEBOUNCE_MS = 150;
-
-/**
- * Per-folder persistence state:
- *
- * - Read lifecycle: `loaded === false` -> one shared `loading` promise created
- *   by ensureFolderLoaded() -> readEntry() reads the marks file -> `loaded = true`.
- * - Write lifecycle: setMarks() marks the entry `dirty` and starts a debounced
- *   `saveTimer`; flushEntry() serializes writes through `writeChain`, clearing
- *   `dirty` before each queued write.
- * - Removal: removeFolders() marks the entry `disposed`, cancels the timer and
- *   drops it from the map; queued writes become no-ops.
- */
 interface FolderEntry {
   folder: vscode.WorkspaceFolder;
-  fileUri: vscode.Uri;
-  data: MarksFile;
+  persistence: MarksFilePersistence;
   loaded: boolean;
   loading: Promise<void> | undefined;
-  dirty: boolean;
-  saveTimer: NodeJS.Timeout | undefined;
-  writeChain: Promise<void>;
   disposed: boolean;
 }
 
@@ -34,10 +19,14 @@ interface FolderEntry {
  * Owns the per-workspace-folder marks files:
  *   <workspaceFolder>/.human-review-marker/marks.json
  *
- * Marks are local only. No network, no git integration.
+ * Reads come from the per-folder cache kept in sync with the file. All writes
+ * go through read-modify-write transactions in {@link MarksFilePersistence}, so
+ * concurrent operations for one folder are serialized and applied to the latest
+ * on-disk content. Marks are local only. No network, no git integration.
  */
 export class MarkStore implements vscode.Disposable {
   private readonly entries = new Map<string, FolderEntry>();
+  private readonly storageAdapter = createWorkspaceStorageAdapter();
 
   constructor(private readonly output: vscode.OutputChannel) {}
 
@@ -52,7 +41,7 @@ export class MarkStore implements vscode.Disposable {
       return;
     }
     if (!entry.loading) {
-      entry.loading = this.readEntry(entry).finally(() => {
+      entry.loading = entry.persistence.load().finally(() => {
         entry.loaded = true;
         entry.loading = undefined;
       });
@@ -70,29 +59,45 @@ export class MarkStore implements vscode.Disposable {
     if (!entry) {
       return [];
     }
-    return entry.data.files[relativePath]?.marks ?? [];
+    return entry.persistence.getMarksForFile(relativePath);
   }
 
   /**
-   * Replace the marks for a file. An empty array deletes the file entry.
-   * Returns true when data was changed.
+   * Replaces the marks for one file inside a read-modify-write transaction.
+   * `mutate` receives the latest marks read from disk; returning an empty array
+   * removes the file entry.
    */
-  setMarks(folder: vscode.WorkspaceFolder, relativePath: string, marks: readonly Mark[]): boolean {
-    const entry = this.findLoadedEntry(folder);
+  async updateFileMarks(
+    folder: vscode.WorkspaceFolder,
+    relativePath: string,
+    mutate: (currentMarks: readonly Mark[]) => readonly Mark[],
+  ): Promise<MarksTransactionStatus> {
+    const entry = await this.getLoadedEntry(folder);
     if (!entry) {
-      return false;
+      return 'failed';
     }
-    const existing = entry.data.files[relativePath];
-    if (marks.length === 0) {
-      if (!existing) {
-        return false;
+    return entry.persistence.runTransaction((current) => {
+      const currentMarks = current.files[relativePath]?.marks ?? [];
+      const nextMarks = mutate(currentMarks);
+      if (nextMarks.length === 0) {
+        delete current.files[relativePath];
+      } else {
+        current.files[relativePath] = { marks: nextMarks.map((mark) => ({ ...mark })) };
       }
-      delete entry.data.files[relativePath];
-    } else {
-      entry.data.files[relativePath] = { marks: marks.map((mark) => ({ ...mark })) };
+      return current;
+    });
+  }
+
+  /** Removes the marks entry for a path and for any entries under that directory prefix. */
+  async deleteFileMarks(folder: vscode.WorkspaceFolder, relativePath: string): Promise<MarksTransactionStatus> {
+    const entry = await this.getLoadedEntry(folder);
+    if (!entry) {
+      return 'failed';
     }
-    this.scheduleSave(entry);
-    return true;
+    return entry.persistence.runTransaction((current) => {
+      removeMarksUnderPath(current.files, relativePath);
+      return current;
+    });
   }
 
   removeFolders(folders: readonly vscode.WorkspaceFolder[]): void {
@@ -103,15 +108,12 @@ export class MarkStore implements vscode.Disposable {
         continue;
       }
       entry.disposed = true;
-      if (entry.saveTimer) {
-        clearTimeout(entry.saveTimer);
-        entry.saveTimer = undefined;
-      }
+      entry.persistence.dispose();
       this.entries.delete(key);
     }
   }
 
-  renameFiles(files: readonly { oldUri: vscode.Uri; newUri: vscode.Uri }[]): void {
+  async renameFiles(files: readonly { oldUri: vscode.Uri; newUri: vscode.Uri }[]): Promise<void> {
     for (const { oldUri, newUri } of files) {
       const oldFolder = vscode.workspace.getWorkspaceFolder(oldUri);
       const newFolder = vscode.workspace.getWorkspaceFolder(newUri);
@@ -123,45 +125,69 @@ export class MarkStore implements vscode.Disposable {
       if (!oldRelative || !newRelative) {
         continue;
       }
+      if (oldFolder.uri.toString() === newFolder.uri.toString() && oldRelative === newRelative) {
+        continue;
+      }
 
-      const oldEntry = this.findLoadedEntry(oldFolder);
-      const newEntry = this.findLoadedEntry(newFolder);
+      const oldEntry = await this.getLoadedEntry(oldFolder);
+      const newEntry = await this.getLoadedEntry(newFolder);
       if (!oldEntry || !newEntry) {
         continue;
       }
 
-      let oldChanged = false;
-      let newChanged = false;
-      for (const key of Object.keys(oldEntry.data.files)) {
-        let target: string | undefined;
-        if (key === oldRelative) {
-          target = newRelative;
-        } else if (key.startsWith(`${oldRelative}/`)) {
-          target = `${newRelative}/${key.slice(oldRelative.length + 1)}`;
-        }
-        if (target === undefined) {
-          continue;
-        }
-        const value = oldEntry.data.files[key];
-        if (!value) {
-          continue;
-        }
-        delete oldEntry.data.files[key];
-        newEntry.data.files[target] = value;
-        oldChanged = true;
-        newChanged = true;
+      if (oldEntry === newEntry) {
+        await oldEntry.persistence.runTransaction((current) => {
+          migrateMarksInFile(current.files, oldRelative, newRelative);
+          return current;
+        });
+        continue;
       }
 
-      if (oldChanged) {
-        this.scheduleSave(oldEntry);
+      const movedEntries: [originalKey: string, targetKey: string, entry: FileMarks][] = [];
+      const removalStatus = await oldEntry.persistence.runTransaction((current) => {
+        for (const key of Object.keys(current.files)) {
+          const target = mapRenamedPath(key, oldRelative, newRelative);
+          if (target === undefined) {
+            continue;
+          }
+          const entry = current.files[key];
+          if (!entry) {
+            continue;
+          }
+          delete current.files[key];
+          movedEntries.push([key, target, entry]);
+        }
+        return current;
+      });
+      if (removalStatus === 'failed' || movedEntries.length === 0) {
+        continue;
       }
-      if (newChanged && newEntry !== oldEntry) {
-        this.scheduleSave(newEntry);
+      const additionStatus = await newEntry.persistence.runTransaction((current) => {
+        for (const [, target, entry] of movedEntries) {
+          current.files[target] = entry;
+        }
+        return current;
+      });
+      if (additionStatus === 'failed') {
+        this.output.appendLine(
+          `[store] Failed to write moved marks for ${newFolder.uri.toString()}/${newRelative}; restoring ${oldRelative}.`,
+        );
+        const restoreStatus = await oldEntry.persistence.runTransaction((current) => {
+          for (const [originalKey, , entry] of movedEntries) {
+            current.files[originalKey] = entry;
+          }
+          return current;
+        });
+        if (restoreStatus === 'failed') {
+          this.output.appendLine(
+            `[store] Failed to restore marks for ${oldFolder.uri.toString()}/${oldRelative} after rename.`,
+          );
+        }
       }
     }
   }
 
-  deleteUris(uris: readonly vscode.Uri[]): void {
+  async deleteUris(uris: readonly vscode.Uri[]): Promise<void> {
     for (const uri of uris) {
       const folder = vscode.workspace.getWorkspaceFolder(uri);
       if (!folder) {
@@ -171,41 +197,18 @@ export class MarkStore implements vscode.Disposable {
       if (!relative) {
         continue;
       }
-      const entry = this.findLoadedEntry(folder);
-      if (!entry) {
-        continue;
-      }
-      let changed = false;
-      for (const key of Object.keys(entry.data.files)) {
-        if (key === relative || key.startsWith(`${relative}/`)) {
-          delete entry.data.files[key];
-          changed = true;
-        }
-      }
-      if (changed) {
-        this.scheduleSave(entry);
-      }
+      await this.deleteFileMarks(folder, relative);
     }
   }
 
-  /** Write any pending changes immediately (used during deactivation). */
+  /** Wait for any queued transactions to finish (used during deactivation). */
   async flushAll(): Promise<void> {
-    const entries = [...this.entries.values()];
-    for (const entry of entries) {
-      if (entry.saveTimer) {
-        clearTimeout(entry.saveTimer);
-        entry.saveTimer = undefined;
-      }
-    }
-    await Promise.all(entries.map((entry) => this.flushEntry(entry)));
+    await Promise.all([...this.entries.values()].map((entry) => entry.persistence.waitForPendingTransactions()));
   }
 
   dispose(): void {
     for (const entry of this.entries.values()) {
-      if (entry.saveTimer) {
-        clearTimeout(entry.saveTimer);
-        entry.saveTimer = undefined;
-      }
+      entry.persistence.dispose();
     }
   }
 
@@ -214,101 +217,122 @@ export class MarkStore implements vscode.Disposable {
     return entry?.loaded ? entry : undefined;
   }
 
+  private async getLoadedEntry(folder: vscode.WorkspaceFolder): Promise<FolderEntry | undefined> {
+    await this.ensureFolderLoaded(folder);
+    const entry = this.findLoadedEntry(folder);
+    return entry && !entry.disposed ? entry : undefined;
+  }
+
   private getOrCreateEntry(folder: vscode.WorkspaceFolder): FolderEntry {
     const key = folder.uri.toString();
     const existing = this.entries.get(key);
     if (existing) {
       return existing;
     }
-    const fileUri = vscode.Uri.joinPath(folder.uri, ...MARKS_FILE_RELATIVE_PATH.split('/'));
+    const filePath = path.join(folder.uri.fsPath, MARKS_DIRECTORY, 'marks.json');
     const entry: FolderEntry = {
       folder,
-      fileUri,
-      data: createEmptyMarksFile(),
+      persistence: new MarksFilePersistence({
+        filePath,
+        directoryPath: path.dirname(filePath),
+        adapter: this.storageAdapter,
+        log: (message) => this.output.appendLine(message),
+      }),
       loaded: false,
       loading: undefined,
-      dirty: false,
-      saveTimer: undefined,
-      writeChain: Promise.resolve(),
       disposed: false,
     };
     this.entries.set(key, entry);
     return entry;
   }
+}
 
-  private async readEntry(entry: FolderEntry): Promise<void> {
-    try {
-      entry.data = await this.readMarksFile(entry.fileUri);
-    } catch (error) {
-      if (!isFileNotFound(error)) {
-        this.reportReadError(entry.fileUri, MARKS_FILE_RELATIVE_PATH, error);
-      }
+function removeMarksUnderPath(files: Record<string, FileMarks>, relativePath: string): void {
+  for (const key of Object.keys(files)) {
+    if (key === relativePath || key.startsWith(`${relativePath}/`)) {
+      delete files[key];
     }
-  }
-
-  private async readMarksFile(uri: vscode.Uri): Promise<MarksFile> {
-    const bytes = await vscode.workspace.fs.readFile(uri);
-    return parseMarksFile(new TextDecoder('utf-8').decode(bytes));
-  }
-
-  private reportReadError(uri: vscode.Uri, relativePath: string, error: unknown): void {
-    const message = error instanceof Error ? error.message : String(error);
-    this.output.appendLine(`[store] Failed to read ${uri.toString()}: ${message}`);
-    void vscode.window.showWarningMessage(
-      `Human Review Marker: Could not read ${relativePath}. Starting with no marks. ${message}`,
-    );
-  }
-
-  private scheduleSave(entry: FolderEntry): void {
-    if (entry.disposed) {
-      return;
-    }
-    entry.dirty = true;
-    if (entry.saveTimer) {
-      clearTimeout(entry.saveTimer);
-    }
-    entry.saveTimer = setTimeout(() => {
-      entry.saveTimer = undefined;
-      void this.flushEntry(entry);
-    }, SAVE_DEBOUNCE_MS);
-  }
-
-  private flushEntry(entry: FolderEntry): Promise<void> {
-    if (!entry.dirty || entry.disposed) {
-      return entry.writeChain;
-    }
-    entry.dirty = false;
-    entry.writeChain = entry.writeChain.then(async () => {
-      if (entry.disposed) {
-        return;
-      }
-      const content = serializeMarksFile(entry.data);
-      try {
-        const directory = vscode.Uri.joinPath(entry.folder.uri, MARKS_DIRECTORY);
-        await ensureDirectory(directory);
-        await vscode.workspace.fs.writeFile(entry.fileUri, new TextEncoder().encode(content));
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        this.output.appendLine(`[store] Failed to write ${entry.fileUri.toString()}: ${message}`);
-        void vscode.window.showErrorMessage(
-          `Human Review Marker: Could not save ${MARKS_FILE_RELATIVE_PATH}. ${message}`,
-        );
-      }
-    });
-    return entry.writeChain;
   }
 }
 
-async function ensureDirectory(uri: vscode.Uri): Promise<void> {
-  try {
-    const stat = await vscode.workspace.fs.stat(uri);
-    if ((stat.type & vscode.FileType.Directory) !== 0) {
-      return;
-    }
-  } catch (error) {
-    if (!isFileNotFound(error)) {
-      throw error;
-    }
+function mapRenamedPath(key: string, oldRelativePath: string, newRelativePath: string): string | undefined {
+  if (key === oldRelativePath) {
+    return newRelativePath;
   }
-  await vscode.workspace.fs.createDirectory(uri);
+  if (key.startsWith(`${oldRelativePath}/`)) {
+    return `${newRelativePath}/${key.slice(oldRelativePath.length + 1)}`;
+  }
+  return undefined;
+}
+
+function migrateMarksInFile(
+  files: Record<string, FileMarks>,
+  oldRelativePath: string,
+  newRelativePath: string,
+): void {
+  const movedEntries: [string, FileMarks][] = [];
+  for (const key of Object.keys(files)) {
+    const target = mapRenamedPath(key, oldRelativePath, newRelativePath);
+    if (target === undefined) {
+      continue;
+    }
+    const entry = files[key];
+    if (!entry) {
+      continue;
+    }
+    delete files[key];
+    movedEntries.push([target, entry]);
+  }
+  for (const [target, entry] of movedEntries) {
+    files[target] = entry;
+  }
+}
+
+function createWorkspaceStorageAdapter(): MarksStorageAdapter {
+  const decoder = new TextDecoder('utf-8');
+  const encoder = new TextEncoder();
+  return {
+    async readText(filePath) {
+      try {
+        const bytes = await vscode.workspace.fs.readFile(vscode.Uri.file(filePath));
+        return decoder.decode(bytes);
+      } catch (error) {
+        if (isFileNotFound(error)) {
+          return undefined;
+        }
+        throw error;
+      }
+    },
+    async ensureDirectory(directoryPath) {
+      const uri = vscode.Uri.file(directoryPath);
+      try {
+        const stat = await vscode.workspace.fs.stat(uri);
+        if ((stat.type & vscode.FileType.Directory) !== 0) {
+          return;
+        }
+      } catch (error) {
+        if (!isFileNotFound(error)) {
+          throw error;
+        }
+      }
+      await vscode.workspace.fs.createDirectory(uri);
+    },
+    async writeText(filePath, content) {
+      await vscode.workspace.fs.writeFile(vscode.Uri.file(filePath), encoder.encode(content));
+    },
+    async rename(sourcePath, targetPath) {
+      await vscode.workspace.fs.rename(vscode.Uri.file(sourcePath), vscode.Uri.file(targetPath), {
+        overwrite: true,
+      });
+    },
+    async deleteFileIfExists(filePath) {
+      try {
+        await vscode.workspace.fs.delete(vscode.Uri.file(filePath), { useTrash: false });
+      } catch (error) {
+        if (!isFileNotFound(error)) {
+          throw error;
+        }
+      }
+    },
+  };
 }
