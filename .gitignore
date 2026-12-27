@@ -60,3 +60,10 @@ Desktop.ini
 
 # Test artifacts
 .vscode-test/
+
+# Local docs (feature development notes and scratch)
+/docs/develop/
+/docs/temp/
+
+# AI Coding Guide
+AGENTS.md

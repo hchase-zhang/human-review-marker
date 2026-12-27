@@ -48,7 +48,8 @@ Trae, VSCodium, and Windsurf.
 
 **Mark as Reviewed / Mark as Question** always set the selected lines to that
 state. Marking over the other state replaces it; marking lines that already
-have the same state is a no-op; adjacent marks of the same state merge.
+have the same state is a no-op; adjacent marks of the same state stay separate
+blocks, so editing one block only invalidates that block.
 
 **Clear Marks in Selection** removes marks of either state from the selected
 lines. Marks that extend beyond the selection are cropped, and a mark that
@@ -68,38 +69,23 @@ empty selection shows a warning and changes nothing.
 ## How changes are handled
 
 Human Review Marker is deliberately honest about code changes: there is no
-stale or "needs review" state. When marked content changes, the mark is removed
-and the lines return to normal.
+stale or "needs review" state. Every mark stores a SHA-256 hash of its marked
+lines and is shown only while the current buffer lines still match it.
 
-Each mark stores the SHA-256 hash of its marked lines, joined with `\n` and
-with no trailing newline.
+- While a file has unsaved changes (**dirty state**), edits and mark/clear
+  commands only update this IDE's **in-memory mark draft** and leave
+  `marks.json` untouched. Saving merges the draft into `marks.json`.
+- Inserting or deleting lines around a mark shifts it; any edit touching a
+  marked line removes that mark.
+- Returning to the saved content (undo/redo, revert, external reload) or closing
+  the editor without saving discards the draft.
+- Clean or unopened files follow external `marks.json` changes. When a source
+  file is edited, deleted, or renamed outside the IDE, stale or orphaned marks
+  are cleaned up.
+- Renaming a file inside the IDE migrates its marks; deleting it removes them.
 
-While a file is open:
-
-- Inserting or deleting lines **above** or **below** a mark shifts the mark so
-  it keeps pointing at the same reviewed lines.
-- Adding whole lines after the end of the marked range keeps the mark; the new
-  lines are not included. Pressing Enter at the end of the last marked line is
-  an example.
-- Inserting whole lines before the first marked line shifts the mark down.
-- Any edit that touches a marked line — typing, splitting, deleting, pasting
-  over, or formatting — removes the mark immediately. This applies to Question
-  marks too.
-- A full-document replacement (for example, some external reloads) removes
-  every mark it overlaps.
-- Undo (`Ctrl+Z`) does not restore a mark that was removed by an edit.
-
-When a file changes while it is **not** tracked by the extension (for example,
-it was edited on disk while closed and then reopened), every mark is verified
-against the current file when the file is opened or saved. Any mark whose text
-no longer matches at its recorded lines is removed. If VS Code is still running
-and reloads an open document through incremental edits, marks follow the live
-edit rules above; if the document was completely unloaded (for example, across
-a restart) and lines were inserted above a mark, the mark is removed rather
-than relocated. This is intentionally conservative: the extension never
-silently shows changed code as reviewed.
-
-The marks file is excluded from marking.
+See `docs/design/` for the detailed rules. The marks file is excluded from
+marking.
 
 ## Settings
 
@@ -134,7 +120,8 @@ without depending on VS Code's `.vscode/` directory.
 
 - Multi-root workspaces keep one file per workspace folder.
 - File keys are workspace-folder-relative POSIX paths (`/` separated).
-- The file is written with a short debounce and flushed during deactivation.
+- All writes update `marks.json` safely and atomically; pending writes are
+  flushed during deactivation.
 - The extension does no Git integration and never syncs or uploads the file.
   This repository's `.gitignore` ignores `.human-review-marker/`; add
   `.human-review-marker/marks.json` to your own `.gitignore` if needed.
@@ -165,10 +152,8 @@ Example:
 `startLine` and `endLine` are 0-based and inclusive. `state` is `reviewed` or
 `question`. A file entry with no marks is removed from the file.
 
-If the marks file cannot be parsed, the extension shows a warning and starts
-with no marks for that workspace folder; the next save overwrites the file. If
-it cannot be written, an error notification is shown and details are written to
-the **Human Review Marker** output channel.
+If the marks file is corrupt or cannot be written, details are logged to the
+**Human Review Marker** output channel and the file is left intact.
 
 ## Scope and limitations
 
@@ -177,9 +162,9 @@ Included:
 - Mark selected line ranges as Reviewed or Question; clear marks in the
   selection or in the whole file.
 - Configurable colors, line highlights, and gutter icons.
-- Local persistence in `.human-review-marker/marks.json`, live shifting and
-  invalidation on edits, verification on open/save, and mark migration on rename
-  or removal on delete.
+- Local persistence in `.human-review-marker/marks.json`, clean/dirty handling
+  with save commit, multi-IDE sync, and cleanup after external source changes,
+  deletions, and renames (IDE renames migrate marks; IDE deletes remove them).
 
 Not included yet:
 
@@ -211,9 +196,8 @@ npm run package           # production build + VSIX package
 ```
 
 - `npm run test:integration` launches your local VS Code with a temporary
-  profile and workspace, verifies commands, persistence, edit shifting, and
-  invalidation, then exits. Set `VSCODE_EXE` if VS Code is not in a standard
-  install location.
+  profile and workspace, verifies commands, persistence and sync behavior, then
+  exits. Set `VSCODE_EXE` if VS Code is not in a standard install location.
 - Debug in VS Code: open `extensions/vscode` as the workspace folder and press
   **F5** (launches an Extension Development Host with `--profile-temp`).
 - Packaging runs `npm run build` (typecheck + minified bundle) via
