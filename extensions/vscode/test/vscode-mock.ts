@@ -80,6 +80,10 @@ export function emitSaveDocument(document: unknown): void {
   events.saveTextDocument.emit(document);
 }
 
+export function emitChangeTextDocument(event: unknown): void {
+  events.changeTextDocument.emit(event);
+}
+
 export class RelativePattern {
   constructor(
     public readonly base: unknown,

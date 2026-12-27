@@ -2,12 +2,11 @@ import { randomUUID } from 'node:crypto';
 import { TextDecoder } from 'node:util';
 import * as vscode from 'vscode';
 import type { TextChange } from './core/changes';
-import { resolveDocumentState, splitSourceTextLines } from './core/document-state';
+import { computeLineChanges, resolveDocumentState, splitSourceTextLines } from './core/document-state';
 import {
   applyDraftChanges,
   clearAllInDraft,
   clearRangeInDraft,
-  createMarkDraft,
   createMarkDraftWithChanges,
   markRangeInDraft,
 } from './core/draft';
@@ -91,18 +90,21 @@ export class ReviewMarkerController implements vscode.Disposable {
       );
       return;
     }
-    const range = selectionToLineRange(editor.selection);
-    if (!range) {
+    const initialRange = selectionToLineRange(editor.selection);
+    if (!initialRange) {
       void vscode.window.showWarningMessage('Human Review Marker: Select one or more lines first.');
       return;
     }
 
-    const lines = getDocumentLines(document);
     await this.store.ensureFolderLoaded(target.folder);
     if (await this.isDocumentInCleanState(document)) {
+      const selection = this.readCurrentSelection(editor);
+      if (!selection) {
+        return;
+      }
       this.drafts.delete(document.uri.toString());
       const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) =>
-        applyMarkState(current, lines, range.startLine, range.endLine, state, {
+        applyMarkState(current, selection.lines, selection.startLine, selection.endLine, state, {
           now: new Date().toISOString(),
           newId: () => randomUUID(),
         }),
@@ -113,13 +115,28 @@ export class ReviewMarkerController implements vscode.Disposable {
       return;
     }
     const key = document.uri.toString();
-    const draft = this.getDraft(document, target);
+    const draft = await this.ensureDraftForDirtyDocument(document, target);
+    if (!draft) {
+      this.output.appendLine(`[review] Unable to prepare a mark draft for ${target.relativePath}.`);
+      return;
+    }
+    const selection = this.readCurrentSelection(editor);
+    if (!selection) {
+      return;
+    }
     this.drafts.set(
       key,
-      markRangeInDraft(draft, lines, range.startLine, range.endLine, state, {
-        now: new Date().toISOString(),
-        newId: () => randomUUID(),
-      }),
+      markRangeInDraft(
+        draft,
+        selection.lines,
+        selection.startLine,
+        selection.endLine,
+        state,
+        {
+          now: new Date().toISOString(),
+          newId: () => randomUUID(),
+        },
+      ),
     );
     this.renderVisibleEditors();
   }
@@ -138,18 +155,27 @@ export class ReviewMarkerController implements vscode.Disposable {
       );
       return;
     }
-    const range = selectionToLineRange(editor.selection);
-    if (!range) {
+    const initialRange = selectionToLineRange(editor.selection);
+    if (!initialRange) {
       void vscode.window.showWarningMessage('Human Review Marker: Select one or more lines first.');
       return;
     }
 
-    const lines = getDocumentLines(document);
     await this.store.ensureFolderLoaded(target.folder);
     if (await this.isDocumentInCleanState(document)) {
+      const selection = this.readCurrentSelection(editor);
+      if (!selection) {
+        return;
+      }
       this.drafts.delete(document.uri.toString());
       const status = await this.store.updateFileMarks(target.folder, target.relativePath, (current) =>
-        clearMarksInRange(current, lines, range.startLine, range.endLine, () => randomUUID()),
+        clearMarksInRange(
+          current,
+          selection.lines,
+          selection.startLine,
+          selection.endLine,
+          () => randomUUID(),
+        ),
       );
       if (status !== 'failed') {
         this.renderVisibleEditors();
@@ -157,8 +183,25 @@ export class ReviewMarkerController implements vscode.Disposable {
       return;
     }
     const key = document.uri.toString();
-    const draft = this.getDraft(document, target);
-    this.drafts.set(key, clearRangeInDraft(draft, lines, range.startLine, range.endLine, () => randomUUID()));
+    const draft = await this.ensureDraftForDirtyDocument(document, target);
+    if (!draft) {
+      this.output.appendLine(`[review] Unable to prepare a mark draft for ${target.relativePath}.`);
+      return;
+    }
+    const selection = this.readCurrentSelection(editor);
+    if (!selection) {
+      return;
+    }
+    this.drafts.set(
+      key,
+      clearRangeInDraft(
+        draft,
+        selection.lines,
+        selection.startLine,
+        selection.endLine,
+        () => randomUUID(),
+      ),
+    );
     this.renderVisibleEditors();
   }
 
@@ -186,7 +229,11 @@ export class ReviewMarkerController implements vscode.Disposable {
       return;
     }
     const key = document.uri.toString();
-    const draft = this.getDraft(document, target);
+    const draft = await this.ensureDraftForDirtyDocument(document, target);
+    if (!draft) {
+      this.output.appendLine(`[review] Unable to prepare a mark draft for ${target.relativePath}.`);
+      return;
+    }
     this.drafts.set(key, clearAllInDraft(draft));
     this.renderVisibleEditors();
   }
@@ -613,7 +660,7 @@ export class ReviewMarkerController implements vscode.Disposable {
     await this.store.ensureFolderLoaded(target.folder);
     if (document.isDirty) {
       if (!this.drafts.has(key)) {
-        this.drafts.set(key, createMarkDraft(this.store.getMarks(target.folder, target.relativePath)));
+        await this.createDraftForDirtyBuffer(document, target);
       }
       return;
     }
@@ -629,7 +676,7 @@ export class ReviewMarkerController implements vscode.Disposable {
       return;
     }
     if (!this.drafts.has(key)) {
-      this.drafts.set(key, createMarkDraft(this.store.getMarks(target.folder, target.relativePath)));
+      await this.createDraftForDirtyBuffer(document, target);
     }
   }
 
@@ -660,15 +707,62 @@ export class ReviewMarkerController implements vscode.Disposable {
     }
   }
 
-  private getDraft(document: vscode.TextDocument, target: DocumentTarget): MarkDraft {
+  private async ensureDraftForDirtyDocument(
+    document: vscode.TextDocument,
+    target: DocumentTarget,
+  ): Promise<MarkDraft | undefined> {
     const key = document.uri.toString();
     const existing = this.drafts.get(key);
     if (existing) {
       return existing;
     }
-    const created = createMarkDraft(this.store.getMarks(target.folder, target.relativePath));
-    this.drafts.set(key, created);
-    return created;
+    return this.createDraftForDirtyBuffer(document, target);
+  }
+
+  /**
+   * Builds an initial draft for a document that is already dirty without
+   * recorded change events by diffing the persisted source lines against the
+   * current buffer lines and applying the diff to the persisted baseline marks.
+   */
+  private async createDraftForDirtyBuffer(
+    document: vscode.TextDocument,
+    target: DocumentTarget,
+  ): Promise<MarkDraft | undefined> {
+    const bufferLinesSnapshot = getDocumentLines(document);
+    const bufferTextSnapshot = document.getText();
+    const sourceText = await this.readSourceFileText(document);
+    const key = document.uri.toString();
+    if (
+      sourceText === undefined ||
+      this.disposed ||
+      this.drafts.has(key) ||
+      document.getText() !== bufferTextSnapshot
+    ) {
+      // The buffer changed or a draft appeared while reading the source file;
+      // the newer change event already created or updated the draft.
+      return this.drafts.get(key);
+    }
+
+    const sourceLines = splitSourceTextLines(sourceText);
+    const changes = computeLineChanges(sourceLines, bufferLinesSnapshot);
+    const baselineMarks = this.store.getMarks(target.folder, target.relativePath);
+    const draft = createMarkDraftWithChanges(baselineMarks, changes, bufferLinesSnapshot);
+    if (resolveDocumentState(document.isDirty, document.getText(), sourceText) !== 'dirty') {
+      return undefined;
+    }
+    this.drafts.set(key, draft);
+    return draft;
+  }
+
+  private readCurrentSelection(
+    editor: vscode.TextEditor,
+  ): { lines: string[]; startLine: number; endLine: number } | undefined {
+    const lines = getDocumentLines(editor.document);
+    const range = selectionToLineRange(editor.selection);
+    if (!range || range.startLine < 0 || range.endLine >= lines.length) {
+      return undefined;
+    }
+    return { lines, startLine: range.startLine, endLine: range.endLine };
   }
 
   private async validateDocument(document: vscode.TextDocument): Promise<void> {

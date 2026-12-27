@@ -7,6 +7,7 @@ import type { MarksTransactionStatus } from '../src/core/marks-persistence';
 import type { Mark } from '../src/core/types';
 import type { MarkStore } from '../src/store';
 import {
+  emitChangeTextDocument,
   emitSaveDocument,
   emitWindowState,
   resetVscodeMock,
@@ -108,6 +109,61 @@ function createDocument(uri: ReturnType<typeof createUri>, lines: string[], isDi
       return text;
     },
   };
+}
+
+function createMutableDocument(
+  uri: ReturnType<typeof createUri>,
+  initialLines: string[],
+  initialDirty: boolean,
+) {
+  let lines = [...initialLines];
+  let text = lines.join('\n');
+  return {
+    uri,
+    isDirty: initialDirty,
+    get lineCount() {
+      return lines.length;
+    },
+    lineAt(line: number) {
+      return { text: lines[line] ?? '' };
+    },
+    getText() {
+      return text;
+    },
+    setLines(nextLines: string[]) {
+      lines = [...nextLines];
+      text = lines.join('\n');
+    },
+  };
+}
+
+function createLineMark(
+  id: string,
+  startLine: number,
+  endLine: number,
+  lines: readonly string[],
+  state: Mark['state'] = 'reviewed',
+): Mark {
+  return {
+    id,
+    startLine,
+    endLine,
+    state,
+    textHash: hashMarkedLines(lines, startLine, endLine),
+    markedAt: '2026-12-27T10:00:00.000Z',
+  };
+}
+
+function decorationLineRanges(
+  editor: ReturnType<typeof createEditor>,
+  state: 'reviewed' | 'question',
+): { startLine: number; endLine: number }[] {
+  const lastRender = editor.decorationCalls.slice(-2);
+  const call = state === 'reviewed' ? lastRender[0] : lastRender[1];
+  return (call?.options ?? []).map((option) => {
+    const range = (option as { range: { startLine: number; endLine: number } }).range;
+    return { startLine: range.startLine, endLine: range.endLine };
+  });
 }
 
 function createEditor(document: ReturnType<typeof createDocument>) {
@@ -289,5 +345,147 @@ describe('ReviewMarkerController', () => {
     expect(store.marks.get('sample.ts')).toEqual([
       expect.objectContaining({ startLine: 0, endLine: 0, state: 'reviewed' }),
     ]);
+  });
+
+  it('aligns an existing dirty document to the persisted source during initialize', async () => {
+    const store = new FakeStore();
+    const folder = createFolder();
+    const sourceLines = ['a', 'b', 'c', 'd', ''];
+    const bufferLines = ['// unsaved', 'a', 'b', 'c', 'd', ''];
+    const baselineMark = createLineMark('m1', 2, 2, sourceLines);
+    store.marks.set('h.ts', [baselineMark]);
+    const document = createMutableDocument(
+      createUri(path.join(ROOT, 'h.ts')),
+      bufferLines,
+      true,
+    );
+    const editor = createEditor(document);
+    vscodeMockState.workspaceFolders = [folder];
+    vscodeMockState.textDocuments = [document];
+    vscodeMockState.visibleTextEditors = [editor];
+    vscodeMockState.findWorkspaceFolder = (uri: { fsPath: string }) =>
+      uri.fsPath.startsWith(ROOT) ? folder : undefined;
+    vscodeMockState.readFile = async () => new TextEncoder().encode(sourceLines.join('\n'));
+
+    const { controller } = createController(store);
+    await controller.initialize();
+
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([{ startLine: 3, endLine: 3 }]);
+
+    const savedText = bufferLines.join('\n');
+    document.isDirty = false;
+    vscodeMockState.readFile = async () => new TextEncoder().encode(savedText);
+    emitSaveDocument(document);
+    await flushAsyncWork();
+
+    expect(store.marks.get('h.ts')).toEqual([
+      expect.objectContaining({
+        id: 'm1',
+        startLine: 3,
+        endLine: 3,
+        textHash: baselineMark.textHash,
+      }),
+    ]);
+  });
+
+  it('builds an aligned draft when a command runs on an already dirty document', async () => {
+    const store = new FakeStore();
+    const folder = createFolder();
+    const sourceLines = ['alpha', 'beta', 'gamma', ''];
+    const bufferLines = ['// top', 'alpha', 'beta', 'gamma', ''];
+    const baselineMark = createLineMark('m1', 1, 1, sourceLines);
+    store.marks.set('cmd.ts', [baselineMark]);
+    const document = createMutableDocument(
+      createUri(path.join(ROOT, 'cmd.ts')),
+      bufferLines,
+      true,
+    );
+    const editor = createEditor(document);
+    editor.selection = { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } };
+    vscodeMockState.workspaceFolders = [folder];
+    vscodeMockState.textDocuments = [document];
+    vscodeMockState.activeTextEditor = editor;
+    vscodeMockState.visibleTextEditors = [editor];
+    vscodeMockState.findWorkspaceFolder = (uri: { fsPath: string }) =>
+      uri.fsPath.startsWith(ROOT) ? folder : undefined;
+    vscodeMockState.readFile = async () => new TextEncoder().encode(sourceLines.join('\n'));
+
+    const { controller } = createController(store);
+    await controller.markState('question');
+
+    expect(store.updateCalls).toBe(0);
+    expect(decorationLineRanges(editor, 'question')).toEqual([{ startLine: 0, endLine: 0 }]);
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([{ startLine: 2, endLine: 2 }]);
+
+    const savedText = bufferLines.join('\n');
+    document.isDirty = false;
+    vscodeMockState.readFile = async () => new TextEncoder().encode(savedText);
+    emitSaveDocument(document);
+    await flushAsyncWork();
+
+    expect(store.marks.get('cmd.ts')).toEqual([
+      expect.objectContaining({ startLine: 0, endLine: 0, state: 'question' }),
+      expect.objectContaining({
+        id: 'm1',
+        startLine: 2,
+        endLine: 2,
+        state: 'reviewed',
+        textHash: baselineMark.textHash,
+      }),
+    ]);
+  });
+
+  it('keeps the newer change-event draft when the source read resolves late', async () => {
+    const store = new FakeStore();
+    const folder = createFolder();
+    const sourceLines = ['a', 'b', 'c', 'd', ''];
+    const baselineMark = createLineMark('m1', 2, 2, sourceLines);
+    store.marks.set('race.ts', [baselineMark]);
+    const document = createMutableDocument(
+      createUri(path.join(ROOT, 'race.ts')),
+      sourceLines,
+      true,
+    );
+    const editor = createEditor(document);
+    editor.selection = { start: { line: 0, character: 0 }, end: { line: 0, character: 4 } };
+    vscodeMockState.workspaceFolders = [folder];
+    vscodeMockState.textDocuments = [document];
+    vscodeMockState.activeTextEditor = editor;
+    vscodeMockState.visibleTextEditors = [editor];
+    vscodeMockState.findWorkspaceFolder = (uri: { fsPath: string }) =>
+      uri.fsPath.startsWith(ROOT) ? folder : undefined;
+
+    let releaseRead: (() => void) | undefined;
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    vscodeMockState.readFile = async () => {
+      await readGate;
+      return new TextEncoder().encode(sourceLines.join('\n'));
+    };
+
+    const { controller } = createController(store);
+    const markPromise = controller.markState('question');
+    await flushAsyncWork();
+
+    document.setLines(['// late', ...sourceLines]);
+    emitChangeTextDocument({
+      document,
+      contentChanges: [
+        {
+          range: {
+            start: { line: 0, character: 0 },
+            end: { line: 0, character: 0 },
+          },
+          text: '// late\n',
+        },
+      ],
+    });
+    releaseRead?.();
+    await markPromise;
+    await flushAsyncWork();
+
+    expect(decorationLineRanges(editor, 'reviewed')).toEqual([{ startLine: 3, endLine: 3 }]);
+    expect(decorationLineRanges(editor, 'question')).toEqual([{ startLine: 0, endLine: 0 }]);
   });
 });
