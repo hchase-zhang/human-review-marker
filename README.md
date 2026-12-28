@@ -18,8 +18,6 @@ Install Human Review Marker in supported IDEs and open the same workspace to get
 | JetBrains | IntelliJ IDEA, PyCharm, GoLand, WebStorm, etc. | Planned |
 | OpenIDEA | OpenIDEA | Planned |
 
-All VS Code-based IDEs use the same `.vsix` package — install it via **Install from VSIX...** in the Extensions view.
-
 ## Documentation
 
 - User guide (menus, clean/dirty states and saving, external changes, multi-IDE rules): [English](docs/guides/user-guide.md) · [中文](docs/guides/user-guide.zh-CN.md)

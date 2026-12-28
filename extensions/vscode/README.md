@@ -52,15 +52,7 @@ get seamless interoperability and automatic review-mark sync.
 
 ## Documentation
 
-### Extension-specific docs
-
 - [Install from source (VSIX), build, development, and technical reference](https://github.com/hchase-zhang/human-review-marker/blob/main/extensions/vscode/DEVELOPMENT.md)
-
-### Shared project docs
-
-- [Full user guide: clean/dirty states and saving, external changes, multi-IDE sync rules](https://github.com/hchase-zhang/human-review-marker/blob/main/docs/guides/user-guide.md)
-- [Design contracts: marking rules, cross-IDE sync, and terminology](https://github.com/hchase-zhang/human-review-marker/tree/main/docs/design)
-- [Shared storage format](https://github.com/hchase-zhang/human-review-marker/blob/main/spec/README.md) · [JSON Schema](https://github.com/hchase-zhang/human-review-marker/blob/main/spec/marks.schema.json)
 
 ---
 
@@ -107,12 +99,4 @@ AI 写代码越来越快，推送前的认真审阅也因此更加重要。Human
 
 ## 文档
 
-### 本扩展文档
-
 - [源码安装（VSIX）、构建测试与开发参考](https://github.com/hchase-zhang/human-review-marker/blob/main/extensions/vscode/DEVELOPMENT.md)
-
-### 项目共享文档
-
-- [完整用户指南：脏态与保存、外部变更、多 IDE 协同规则](https://github.com/hchase-zhang/human-review-marker/blob/main/docs/guides/user-guide.zh-CN.md)
-- [设计契约文档：颜色规则、跨 IDE 同步与术语](https://github.com/hchase-zhang/human-review-marker/tree/main/docs/design)
-- [共享存储格式规范](https://github.com/hchase-zhang/human-review-marker/blob/main/spec/README.md) · [JSON Schema](https://github.com/hchase-zhang/human-review-marker/blob/main/spec/marks.schema.json)

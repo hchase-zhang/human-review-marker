@@ -18,8 +18,6 @@ AI 写代码越来越快，推送前的认真审阅也因此更加重要。Human
 | JetBrains | IntelliJ IDEA、PyCharm、GoLand、WebStorm 等 | 已计划支持 |
 | OpenIDEA | OpenIDEA | 已计划支持 |
 
-VS Code 系 IDE 共用同一个 `.vsix` 安装包，通过扩展面板「从 VSIX 安装」（Install from VSIX...）即可安装。
-
 ## 文档
 
 - 用户指南（菜单、脏态与保存、外部变更、多 IDE 协同）：[中文](docs/guides/user-guide.zh-CN.md) · [English](docs/guides/user-guide.md)
