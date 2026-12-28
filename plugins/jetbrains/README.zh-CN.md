@@ -7,7 +7,7 @@
 本目录为 Human Review Marker 未来的 JetBrains 插件预留，目标覆盖 IntelliJ
 IDEA、PyCharm、GoLand 以及其他基于 IntelliJ Platform 的 IDE。目前目录仅作占位，
 尚未实现 JetBrains 插件；当前唯一实现是
-[`extensions/vscode/`](../../extensions/vscode/README.zh-CN.md) 中的 VS Code 系扩展。
+[`extensions/vscode/`](../../extensions/vscode/README.md) 中的 VS Code 系扩展。
 
 ## 实现约定
 

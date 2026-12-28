@@ -4,36 +4,28 @@ English | [简体中文](README.zh-CN.md)
 
 **Mark the code you've actually read.**
 
-AI writes code faster than ever, so thorough review before pushing matters more than ever. Human Review Marker helps reviewers personally walk through the code and mark the lines they have actually read. When the code changes, those marks fall away — keeping review progress clear and honest.
+AI writes code faster than ever, making careful review before pushing more important than ever. Human Review Marker helps you walk through the code yourself and mark the lines you've actually read. When the code changes, the affected marks disappear automatically — keeping review progress clear and honest.
 
-Human Review Marker is an open-source, local-first project for human code review across IDEs. The first implementation is a VS Code extension. It uses only the standard VS Code extension API, so the same build also works in VS Code-based IDEs such as CodeBuddy, Cursor, Trae, VSCodium, and Windsurf. A JetBrains plugin for IntelliJ IDEA, PyCharm, GoLand, and other IntelliJ Platform-based IDEs is planned.
+**Seamless across IDEs, with real-time sync.** Install Human Review Marker in multiple supported IDEs and open the same workspace — review marks sync in real time. Start reviewing in VS Code, then continue in Cursor — your review progress follows you seamlessly.
 
-## Repository layout
+## Supported IDEs and Roadmap
 
-```
-human-review-marker/
-├─ extensions/vscode/        VS Code-family extension (TypeScript)
-├─ plugins/jetbrains/        Reserved for a future JetBrains plugin
-└─ spec/                     Shared, IDE-neutral storage format
-```
+Install Human Review Marker in supported IDEs and open the same workspace to get seamless interoperability and automatic review-mark sync.
 
-## Compatibility
-
-| IDE | Status | Install |
+| IDE family | IDEs | Status |
 |---|---|---|
-| VS Code 1.85+ | Supported | Install the VSIX |
-| CodeBuddy, Cursor, Trae, VSCodium, Windsurf, and other VS Code-based IDEs | Supported via the same VSIX | Install the VSIX |
-| JetBrains IDEs (IntelliJ IDEA, PyCharm, GoLand, WebStorm, …) | Planned; directory reserved | — |
+| VS Code | VS Code, CodeBuddy, Cursor, Trae, VSCodium, Windsurf, etc. | Supported |
+| JetBrains | IntelliJ IDEA, PyCharm, GoLand, WebStorm, etc. | Planned |
+| OpenIDEA | OpenIDEA | Planned |
+
+All VS Code-based IDEs use the same `.vsix` package — install it via **Install from VSIX...** in the Extensions view.
 
 ## Documentation
 
-- VS Code extension guide: [English](extensions/vscode/README.md) · [简体中文](extensions/vscode/README.zh-CN.md)
-- Shared storage format: [spec/README.md](spec/README.md) · [spec/marks.schema.json](spec/marks.schema.json)
-
-## Build from source
-
-See the [VS Code extension guide](extensions/vscode/README.md#development) for local build, test, and install instructions.
+- User guide (menus, clean/dirty states and saving, external changes, multi-IDE rules): [English](docs/guides/user-guide.md) · [中文](docs/guides/user-guide.zh-CN.md)
+- Design contracts for marking rules and cross-IDE sync: [docs/design/](docs/design/)
+- Shared storage format and JSON Schema: [spec/README.md](spec/README.md) · [spec/marks.schema.json](spec/marks.schema.json)
 
 ## License
 
-[MIT](LICENSE)
+Licensed under the [MIT License](LICENSE).

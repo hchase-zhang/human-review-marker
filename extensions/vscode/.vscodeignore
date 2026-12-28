@@ -8,7 +8,7 @@ node_modules/**
 **/*.map
 tsconfig.json
 esbuild.js
-README.zh-CN.md
+DEVELOPMENT.md
 eslint.config.*
 vitest.config.*
 package-lock.json

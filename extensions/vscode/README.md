@@ -1,215 +1,118 @@
-# Human Review Marker
+<a id="en"></a>
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](#zh-cn)
+
+# Human Review Marker
 
 **Mark the code you've actually read.**
 
-AI writes code faster than ever, so thorough review before pushing matters more
-than ever. Human Review Marker helps reviewers personally walk through the code
-and mark the lines they have actually read. When the code changes, those marks
-fall away — keeping review progress clear and honest.
+AI writes code faster than ever, making careful review before pushing more
+important than ever. Human Review Marker helps you walk through the code
+yourself and mark the lines you've actually read. When the code changes, the
+affected marks disappear automatically — keeping review progress clear and
+honest.
 
-It is a VS Code extension built only on the standard VS Code extension API, so
-the same build also works in VS Code-based IDEs such as CodeBuddy, Cursor,
-Trae, VSCodium, and Windsurf.
+**Seamless across IDEs, with real-time sync.** Install Human Review Marker in
+multiple supported IDEs and open the same workspace — review marks sync in real
+time. Start reviewing in VS Code, then continue in Cursor — your review progress
+follows you seamlessly.
 
-- Two states: **Reviewed** (green) and **Question** (amber).
-- Whole-line background, gutter icon, and overview ruler mark.
-- Marks persist locally in `.human-review-marker/marks.json`.
-- No telemetry, no network requests, no accounts.
-
-## Install
-
-- **Local VSIX (VS Code):** build the package from source (see
-  [Development](#development)), then run:
-
-  ```powershell
-  code --install-extension .\human-review-marker-0.2.0.vsix
-  ```
-
-  Or use **Extensions** → `...` → **Install from VSIX...**.
-- **CodeBuddy, Cursor, Trae, VSCodium, Windsurf, and other VS Code-based IDEs:**
-  install the same VSIX via **Install from VSIX...**, or use the IDE's CLI if
-  available (for example,
-  `buddycn --install-extension .\human-review-marker-0.2.0.vsix`).
+- **Two review states**: Reviewed (green) and Question (amber), with line highlights, gutter icons, and overview ruler marks.
+- **Honest progress**: editing a marked line immediately removes its mark; adding or removing lines above or below only shifts it.
+- **Local and private**: no accounts, no cloud, no network requests, no extra setup.
 
 ## Usage
 
-1. Open a file inside a workspace folder.
+1. Open a local file inside a workspace folder.
 2. Select the line(s) you want to mark.
-3. Run a command from the editor context menu or the Command Palette:
+3. Run a command from the editor right-click menu or the Command Palette:
 
 | Command | Default shortcut | Effect |
 |---|---|---|
-| **Human Review Marker: Mark as Reviewed** | `Ctrl+Alt+R` (`Cmd+Alt+R` on macOS) | Sets the selected lines to Reviewed. |
-| **Human Review Marker: Mark as Question** | `Ctrl+Alt+Q` (`Cmd+Alt+Q` on macOS) | Sets the selected lines to Question. |
-| **Human Review Marker: Clear Marks in Selection** | `Ctrl+Alt+U` (`Cmd+Alt+U` on macOS) | Removes marks of either state from the selected lines. |
-| **Human Review Marker: Clear All Marks in File** | — | Removes every mark in the current file. |
+| **Human Review Marker: Mark as Reviewed** | `Ctrl+Alt+R` (`Cmd+Alt+R` on macOS) | Marks the selected lines as Reviewed |
+| **Human Review Marker: Mark as Question** | `Ctrl+Alt+Q` (`Cmd+Alt+Q` on macOS) | Marks the selected lines as Question |
+| **Human Review Marker: Clear Marks in Selection** | `Ctrl+Alt+U` (`Cmd+Alt+U` on macOS) | Clears marks from the selected lines |
+| **Human Review Marker: Clear All Marks in File** | — | Clears all marks in the current file |
 
-**Mark as Reviewed / Mark as Question** always set the selected lines to that
-state. Marking over the other state replaces it; marking lines that already
-have the same state is a no-op; adjacent marks of the same state stay separate
-blocks, so editing one block only invalidates that block.
+Marking with the other state replaces the original state; adjacent marks of
+the same state stay independent, and partial clears are cropped or split
+automatically. Shortcuts require a text selection and can be customized by
+searching for `reviewMarker` in **Keyboard Shortcuts**.
 
-**Clear Marks in Selection** removes marks of either state from the selected
-lines. Marks that extend beyond the selection are cropped, and a mark that
-spans the selection is split into two.
+## Supported IDEs and Roadmap
 
-**Clear All Marks in File** removes every mark in the current file.
+Install Human Review Marker in supported IDEs and open the same workspace to
+get seamless interoperability and automatic review-mark sync.
 
-Shortcuts are active only while text is selected in an editor
-(`editorHasSelection`). Change them in **Keyboard Shortcuts**
-(`Preferences: Open Keyboard Shortcuts (JSON)`) by searching for
-`reviewMarker`.
-
-A selection ending at column 0 of a following line does not include that line.
-Commands require a non-empty selection; running a mark or clear command with an
-empty selection shows a warning and changes nothing.
-
-## How changes are handled
-
-Human Review Marker is deliberately honest about code changes: there is no
-stale or "needs review" state. Every mark stores a SHA-256 hash of its marked
-lines and is shown only while the current buffer lines still match it.
-
-- While a file has unsaved changes (**dirty state**), edits and mark/clear
-  commands only update this IDE's **in-memory mark draft** and leave
-  `marks.json` untouched. Saving merges the draft into `marks.json`.
-- Inserting or deleting lines around a mark shifts it; any edit touching a
-  marked line removes that mark.
-- Returning to the saved content (undo/redo, revert, external reload) or closing
-  the editor without saving discards the draft.
-- Clean or unopened files follow external `marks.json` changes. When a source
-  file is edited, deleted, or renamed outside the IDE, stale or orphaned marks
-  are cleaned up.
-- Renaming a file inside the IDE migrates its marks; deleting it removes them.
-
-See `docs/design/` for the detailed rules. The marks file is excluded from
-marking.
-
-## Settings
-
-| Setting | Default | Description |
+| IDE family | IDEs | Status |
 |---|---|---|
-| `reviewMarker.reviewedColor` | `rgba(46, 160, 67, 0.18)` | Background color for Reviewed lines (any CSS color). |
-| `reviewMarker.questionColor` | `rgba(210, 153, 34, 0.22)` | Background color for Question lines (any CSS color). |
-| `reviewMarker.showLineHighlights` | `true` | Show the full-line background highlight. |
-| `reviewMarker.showGutterIcons` | `true` | Show check and question icons in the editor gutter. |
+| VS Code | VS Code, CodeBuddy, Cursor, Trae, VSCodium, Windsurf, etc. | Supported |
+| JetBrains | IntelliJ IDEA, PyCharm, GoLand, WebStorm, etc. | Planned |
+| OpenIDEA | OpenIDEA | Planned |
 
-Example `.vscode/settings.json`:
+## Documentation
 
-```json
-{
-  "reviewMarker.reviewedColor": "rgba(46, 160, 67, 0.2)",
-  "reviewMarker.questionColor": "rgba(210, 153, 34, 0.25)"
-}
-```
+### Extension-specific docs
 
-Overview ruler marks use the configured colors as well.
+- [Install from source (VSIX), build, development, and technical reference](https://github.com/hchase-zhang/human-review-marker/blob/main/extensions/vscode/DEVELOPMENT.md)
 
-## Storage
+### Shared project docs
 
-Marks are stored locally, per workspace folder, in:
+- [Full user guide: clean/dirty states and saving, external changes, multi-IDE sync rules](https://github.com/hchase-zhang/human-review-marker/blob/main/docs/guides/user-guide.md)
+- [Design contracts: marking rules, cross-IDE sync, and terminology](https://github.com/hchase-zhang/human-review-marker/tree/main/docs/design)
+- [Shared storage format](https://github.com/hchase-zhang/human-review-marker/blob/main/spec/README.md) · [JSON Schema](https://github.com/hchase-zhang/human-review-marker/blob/main/spec/marks.schema.json)
 
-```
-<workspaceFolder>/.human-review-marker/marks.json
-```
+---
 
-The path is IDE-neutral, so plugins for other IDEs can read the same file
-without depending on VS Code's `.vscode/` directory.
+<a id="zh-cn"></a>
 
-- Multi-root workspaces keep one file per workspace folder.
-- File keys are workspace-folder-relative POSIX paths (`/` separated).
-- All writes update `marks.json` safely and atomically; pending writes are
-  flushed during deactivation.
-- The extension does no Git integration and never syncs or uploads the file.
-  This repository's `.gitignore` ignores `.human-review-marker/`; add
-  `.human-review-marker/marks.json` to your own `.gitignore` if needed.
-- Format version 1 is documented by the JSON Schema at `spec/marks.schema.json`.
+[English](#en) | 简体中文
 
-Example:
+# Human Review Marker
 
-```json
-{
-  "version": 1,
-  "files": {
-    "src/example.ts": {
-      "marks": [
-        {
-          "id": "d4f1c2a0-6a0e-4d3d-9a1e-1c2b3a4d5e6f",
-          "startLine": 10,
-          "endLine": 15,
-          "state": "reviewed",
-          "textHash": "sha256:…",
-          "markedAt": "2026-12-24T10:00:00.000Z"
-        }
-      ]
-    }
-  }
-}
-```
+**亲手读过的代码，一眼看出来。**
 
-`startLine` and `endLine` are 0-based and inclusive. `state` is `reviewed` or
-`question`. A file entry with no marks is removed from the file.
+AI 写代码越来越快，推送前的认真审阅也因此更加重要。Human Review Marker 帮你亲手梳理代码、标出已经读过的行；代码一旦改动，受影响的标记就会自动消失，让审阅进度始终清晰、诚实。
 
-If the marks file is corrupt or cannot be written, details are logged to the
-**Human Review Marker** output channel and the file is left intact.
+**跨 IDE 无缝衔接，标记实时同步。** 在多个支持的 IDE 中安装 Human Review Marker 并打开同一工作区，审阅标记即可实时同步。在 VS Code 审阅到一半，切到 Cursor 接着看，审阅进度无缝跟随。
 
-## Scope and limitations
+- **两种标记状态**：Reviewed（已读，绿色）和 Question（有疑问，琥珀色），支持整行高亮、行号槽图标和滚动条标尺标记。
+- **进度诚实可靠**：编辑已标记的行会立即移除该处标记；在上方或下方增删行只会让标记随之平移。
+- **纯本地、重隐私**：无需账号、无需云端、无网络请求、零额外配置。
 
-Included:
+## 使用方法
 
-- Mark selected line ranges as Reviewed or Question; clear marks in the
-  selection or in the whole file.
-- Configurable colors, line highlights, and gutter icons.
-- Local persistence in `.human-review-marker/marks.json`, clean/dirty handling
-  with save commit, multi-IDE sync, and cleanup after external source changes,
-  deletions, and renames (IDE renames migrate marks; IDE deletes remove them).
+1. 打开工作区文件夹内的本地文件。
+2. 选中要标记的一行或多行。
+3. 通过编辑器右键菜单或命令面板执行命令：
 
-Not included yet:
+| 命令 | 默认快捷键 | 作用 |
+|---|---|---|
+| **Human Review Marker: Mark as Reviewed** | `Ctrl+Alt+R`（macOS 为 `Cmd+Alt+R`） | 将选中行标记为 Reviewed（已读） |
+| **Human Review Marker: Mark as Question** | `Ctrl+Alt+Q`（macOS 为 `Cmd+Alt+Q`） | 将选中行标记为 Question（有疑问） |
+| **Human Review Marker: Clear Marks in Selection** | `Ctrl+Alt+U`（macOS 为 `Cmd+Alt+U`） | 清除选中行上的标记 |
+| **Human Review Marker: Clear All Marks in File** | — | 清除当前文件的全部标记 |
 
-- File-level or folder-level review status, Explorer badges, status bar
-  coverage, next-mark navigation.
-- Comments or notes on marks, review reports, and states beyond
-  Reviewed/Question.
-- Git integration or sharing marks between people.
-- Remote or virtual documents, and files outside an open workspace folder. Only
-  local `file` scheme documents inside a workspace folder can be marked;
-  untitled editors and files outside a folder show a warning.
-- Undo for marking or clearing commands.
-- Conflict handling when the same workspace folder is open in multiple editor
-  windows or IDEs at once.
-- Non-English UI strings (English only for now).
+用另一种状态标记会覆盖原状态；相邻的同状态标记保持独立，部分清除时会自动裁剪或拆分。快捷键需在有文本选区时生效，可在 **Keyboard Shortcuts** 中搜索 `reviewMarker` 自定义。
 
-## Development
+## 支持的 IDE 与规划
 
-Requires Node.js 22.12+ or 24+.
+在已支持的 IDE 中安装 Human Review Marker 并打开同一工作区，即可无缝协同、自动同步审阅标记。
 
-```powershell
-cd extensions/vscode
-npm install
-npm run compile           # typecheck + esbuild
-npm test                  # Vitest unit tests
-npm run test:integration  # isolated local VS Code instance (requires VS Code)
-npm run watch             # rebuild on change
-npm run package           # production build + VSIX package
-```
+| IDE 系列 | IDE | 支持状态 |
+|---|---|---|
+| VS Code | VS Code、CodeBuddy、Cursor、Trae、VSCodium、Windsurf 等 | 已支持 |
+| JetBrains | IntelliJ IDEA、PyCharm、GoLand、WebStorm 等 | 已计划支持 |
+| OpenIDEA | OpenIDEA | 已计划支持 |
 
-- `npm run test:integration` launches your local VS Code with a temporary
-  profile and workspace, verifies commands, persistence and sync behavior, then
-  exits. Set `VSCODE_EXE` if VS Code is not in a standard install location.
-- Debug in VS Code: open `extensions/vscode` as the workspace folder and press
-  **F5** (launches an Extension Development Host with `--profile-temp`).
-- Packaging runs `npm run build` (typecheck + minified bundle) via
-  `vscode:prepublish` and writes `human-review-marker-0.2.0.vsix` to
-  `extensions/vscode/`.
+## 文档
 
-## Privacy
+### 本扩展文档
 
-The extension contains no telemetry, analytics, or network code. It only reads
-and writes `.human-review-marker/marks.json` inside the workspace folders you
-open, plus its own bundled icons.
+- [源码安装（VSIX）、构建测试与开发参考](https://github.com/hchase-zhang/human-review-marker/blob/main/extensions/vscode/DEVELOPMENT.md)
 
-## License
+### 项目共享文档
 
-MIT
+- [完整用户指南：脏态与保存、外部变更、多 IDE 协同规则](https://github.com/hchase-zhang/human-review-marker/blob/main/docs/guides/user-guide.zh-CN.md)
+- [设计契约文档：颜色规则、跨 IDE 同步与术语](https://github.com/hchase-zhang/human-review-marker/tree/main/docs/design)
+- [共享存储格式规范](https://github.com/hchase-zhang/human-review-marker/blob/main/spec/README.md) · [JSON Schema](https://github.com/hchase-zhang/human-review-marker/blob/main/spec/marks.schema.json)
