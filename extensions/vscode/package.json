@@ -2,7 +2,7 @@
   "name": "human-review-marker",
   "displayName": "Human Review Marker",
   "description": "Human review for AI-generated code — mark the lines you've actually read, and keep review progress honest when code changes.",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "publisher": "hchase-zhang",
   "license": "MIT",
   "icon": "icon.png",
