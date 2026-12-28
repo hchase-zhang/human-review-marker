@@ -1,0 +1,22 @@
+<idea-plugin>
+    <id>io.github.hchasezhang.humanreviewmarker</id>
+    <name>Human Review Marker</name>
+    <vendor url="https://github.com/hchase-zhang">hchase-zhang</vendor>
+    <description><![CDATA[
+        <p>Marks the lines a human has actually reviewed and keeps review progress honest when AI-generated code changes.</p>
+        <ul>
+            <li>Mark lines as reviewed so you can see what still needs a human read.</li>
+            <li>Keep review progress attached to the right lines when code changes.</li>
+        </ul>
+        <p>This is an early preview build. Editor integration is coming in a future release.</p>
+    ]]></description>
+    <depends>com.intellij.modules.platform</depends>
+    <idea-version since-build="242"/>
+    <actions>
+        <action id="HumanReviewMarker.Preview"
+                class="io.github.hchasezhang.humanreviewmarker.HumanReviewMarkerAction"
+                text="Human Review Marker Preview">
+            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        </action>
+    </actions>
+</idea-plugin>

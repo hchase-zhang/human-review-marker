@@ -7,6 +7,9 @@ node_modules/
 # Build output and caches
 dist/
 out/
+**/.gradle/
+plugins/jetbrains/build/
+plugins/jetbrains/.intellijPlatform/
 *.vsix
 *.tsbuildinfo
 .eslintcache
@@ -45,6 +48,7 @@ pnpm-debug.log*
 *.sln.docstates
 
 # Other editors / IDEs
+.openidea/
 .history/
 .settings/
 .project
