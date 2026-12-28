@@ -7,14 +7,13 @@ Minimal IntelliJ Platform plugin used to hold the plugin ID
 ## Requirements
 
 - JDK 21 (the plugin compiles against IntelliJ IDEA Community 2024.2, which uses Java 21)
-- Gradle 9.x (required by IntelliJ Platform Gradle Plugin 2.20.x)
+- Gradle Wrapper pins Gradle 9.9.4 (required by IntelliJ Platform Gradle Plugin 2.20.x)
 
 ## Build
 
 ```sh
 cd plugins/jetbrains
-gradle wrapper --gradle-version 9.9.4   # once, to keep the wrapper in the repository
-gradle buildPlugin
+./gradlew buildPlugin      # Windows: gradlew.bat buildPlugin
 ```
 
 The distributable archive is written to `build/distributions/human-review-marker-0.1.0.zip`.
