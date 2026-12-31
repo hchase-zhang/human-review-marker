@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "description": "Line text hashing contract for marks.json textHash.",
+  "cases": [
+    {
+      "name": "hashes selected lines joined by newlines without a trailing newline",
+      "operation": "hash-marked-lines",
+      "input": {
+        "lines": [
+          "alpha",
+          "beta",
+          "gamma"
+        ],
+        "startLine": 1,
+        "endLine": 2
+      },
+      "expected": {
+        "textHash": "sha256:5b65a8162f2d2f6962a81f9e798cb1ec0d6d4744755e51b96551389a02aa0bcf"
+      }
+    },
+    {
+      "name": "hashes a single line",
+      "operation": "hash-marked-lines",
+      "input": {
+        "lines": [
+          "alpha",
+          "beta"
+        ],
+        "startLine": 1,
+        "endLine": 1
+      },
+      "expected": {
+        "textHash": "sha256:f44e64e75f3948e9f73f8dfa94721c4ce8cbb4f265c4790c702b2d41cfbf2753"
+      }
+    },
+    {
+      "name": "hashes an empty line as the empty string",
+      "operation": "hash-marked-lines",
+      "input": {
+        "lines": [
+          ""
+        ],
+        "startLine": 0,
+        "endLine": 0
+      },
+      "expected": {
+        "textHash": "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      }
+    },
+    {
+      "name": "hashes UTF-8 text consistently",
+      "operation": "hash-marked-lines",
+      "input": {
+        "lines": [
+          "人工审阅",
+          "🙂 review"
+        ],
+        "startLine": 0,
+        "endLine": 1
+      },
+      "expected": {
+        "textHash": "sha256:06445eb8cf78613c9f542eb4bed9340ee9bcede8b3c7a19f155d367d52cd8c64"
+      }
+    },
+    {
+      "name": "preserves leading, trailing, and tab whitespace inside line text",
+      "operation": "hash-marked-lines",
+      "input": {
+        "lines": [
+          "  indented",
+          "tab\tend"
+        ],
+        "startLine": 0,
+        "endLine": 1
+      },
+      "expected": {
+        "textHash": "sha256:cb2286eb024fb04c36a9b0ea7850578fe309db120323d505bb35c23210b2c553"
+      }
+    }
+  ]
+}

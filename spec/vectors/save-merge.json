@@ -1,0 +1,713 @@
+{
+  "version": 1,
+  "description": "Read-modify-write merge of a dirty draft on save with concurrent IDE changes.",
+  "cases": [
+    {
+      "name": "does not revive a mark deleted by another IDE",
+      "operation": "merge-marks-on-save",
+      "input": {
+        "latestMarks": [],
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 1,
+              "endLine": 2,
+              "state": "reviewed",
+              "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "savedLines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "marks": []
+      }
+    },
+    {
+      "name": "applies local line shifts to a mark that still exists on disk",
+      "operation": "merge-marks-on-save",
+      "input": {
+        "latestMarks": [
+          {
+            "id": "m1",
+            "startLine": 2,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:43fc3d02ea6e854a19e994c75467d8163dde2464c83a12a5c56c59f47f75e253",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 3,
+              "endLine": 4,
+              "state": "reviewed",
+              "textHash": "sha256:43fc3d02ea6e854a19e994c75467d8163dde2464c83a12a5c56c59f47f75e253",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "savedLines": [
+          "inserted",
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 3,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:43fc3d02ea6e854a19e994c75467d8163dde2464c83a12a5c56c59f47f75e253",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "writes marks created locally while the document was dirty",
+      "operation": "merge-marks-on-save",
+      "input": {
+        "latestMarks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 0,
+              "endLine": 0,
+              "state": "reviewed",
+              "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            },
+            {
+              "id": "m10",
+              "startLine": 3,
+              "endLine": 4,
+              "state": "question",
+              "textHash": "sha256:c5c7ff1b50a783bbad2d3f818af9fd1ee28a981e76a2d9cc5b6011b15f1ad132",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": [
+            "m10"
+          ]
+        },
+        "savedLines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "m10",
+            "startLine": 3,
+            "endLine": 4,
+            "state": "question",
+            "textHash": "sha256:c5c7ff1b50a783bbad2d3f818af9fd1ee28a981e76a2d9cc5b6011b15f1ad132",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "keeps other-IDE marks that match the saved source lines",
+      "operation": "merge-marks-on-save",
+      "input": {
+        "latestMarks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "other",
+            "startLine": 4,
+            "endLine": 5,
+            "state": "reviewed",
+            "textHash": "sha256:b3eaea502b3d5cffbd6c98df9dad737b3f9cbebba119143de8ffa0a6c58b280d",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 0,
+              "endLine": 0,
+              "state": "reviewed",
+              "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "savedLines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "other",
+            "startLine": 4,
+            "endLine": 5,
+            "state": "reviewed",
+            "textHash": "sha256:b3eaea502b3d5cffbd6c98df9dad737b3f9cbebba119143de8ffa0a6c58b280d",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "drops other-IDE marks whose text no longer matches the saved lines",
+      "operation": "merge-marks-on-save",
+      "input": {
+        "latestMarks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "other",
+            "startLine": 4,
+            "endLine": 5,
+            "state": "reviewed",
+            "textHash": "sha256:b3eaea502b3d5cffbd6c98df9dad737b3f9cbebba119143de8ffa0a6c58b280d",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 0,
+              "endLine": 0,
+              "state": "reviewed",
+              "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "savedLines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five changed"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "drops local marks whose recorded text changed before saving",
+      "operation": "merge-marks-on-save",
+      "input": {
+        "latestMarks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 0,
+              "endLine": 0,
+              "state": "reviewed",
+              "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            },
+            {
+              "id": "m10",
+              "startLine": 3,
+              "endLine": 3,
+              "state": "question",
+              "textHash": "sha256:8b5b9db0c13db24256c829aa364aa90c6d2eba318b9232a4ab9313b954d3555f",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": [
+            "m10"
+          ]
+        },
+        "savedLines": [
+          "zero",
+          "one",
+          "two",
+          "three changed",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "drops base marks cleared locally while keeping other-IDE additions",
+      "operation": "merge-marks-on-save",
+      "input": {
+        "latestMarks": [
+          {
+            "id": "m1",
+            "startLine": 1,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "other",
+            "startLine": 4,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:04efaf080f5a3e74e1c29d1ca6a48569382cbbcd324e8d59d2b83ef21c039f00",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "draft": {
+          "marks": [],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "savedLines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "other",
+            "startLine": 4,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:04efaf080f5a3e74e1c29d1ca6a48569382cbbcd324e8d59d2b83ef21c039f00",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "does not treat baseline marks invalidated in the draft as other-IDE additions",
+      "operation": "merge-marks-on-save",
+      "input": {
+        "latestMarks": [
+          {
+            "id": "m1",
+            "startLine": 1,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "draft": {
+          "marks": [],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "savedLines": [
+          "zero",
+          "one",
+          "two changed",
+          "three",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "marks": []
+      }
+    },
+    {
+      "name": "keeps fresh ids created by clearing part of a baseline mark while dirty",
+      "operation": "merge-marks-on-save",
+      "input": {
+        "latestMarks": [
+          {
+            "id": "m1",
+            "startLine": 1,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:c2fa7d384065e108cf8746af983dfe308f3cc709631df3f2615d450e1f07fd0d",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "draft": {
+          "marks": [
+            {
+              "id": "split-1",
+              "startLine": 1,
+              "endLine": 1,
+              "state": "reviewed",
+              "textHash": "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+              "markedAt": "2026-12-26T09:00:00.000Z"
+            },
+            {
+              "id": "split-2",
+              "startLine": 3,
+              "endLine": 4,
+              "state": "reviewed",
+              "textHash": "sha256:c5c7ff1b50a783bbad2d3f818af9fd1ee28a981e76a2d9cc5b6011b15f1ad132",
+              "markedAt": "2026-12-26T09:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": [
+            "split-1",
+            "split-2"
+          ]
+        },
+        "savedLines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "split-1",
+            "startLine": 1,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          },
+          {
+            "id": "split-2",
+            "startLine": 3,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:c5c7ff1b50a783bbad2d3f818af9fd1ee28a981e76a2d9cc5b6011b15f1ad132",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "normalizes overlaps between draft marks and other-IDE marks",
+      "operation": "merge-marks-on-save",
+      "input": {
+        "latestMarks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:82d9b71108a930754ffd5c78a7b2c6566c386525ec9402794bea9d248acf5f92",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "other",
+            "startLine": 1,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:058053d87c818d699cde0f00d670bca0e1c6ad857caa9758ea6a556d7c64fcee",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 0,
+              "endLine": 1,
+              "state": "reviewed",
+              "textHash": "sha256:82d9b71108a930754ffd5c78a7b2c6566c386525ec9402794bea9d248acf5f92",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "savedLines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:82d9b71108a930754ffd5c78a7b2c6566c386525ec9402794bea9d248acf5f92",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "other",
+            "startLine": 2,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:43fc3d02ea6e854a19e994c75467d8163dde2464c83a12a5c56c59f47f75e253",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "does not revive a block partially cleared by another IDE while the draft still holds it",
+      "operation": "merge-marks-on-save",
+      "input": {
+        "latestMarks": [
+          {
+            "id": "clear-piece-id",
+            "startLine": 1,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 1,
+              "endLine": 4,
+              "state": "reviewed",
+              "textHash": "sha256:c2fa7d384065e108cf8746af983dfe308f3cc709631df3f2615d450e1f07fd0d",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "savedLines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "clear-piece-id",
+            "startLine": 1,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "keeps other-IDE state-change pieces and drops the old draft range",
+      "operation": "merge-marks-on-save",
+      "input": {
+        "latestMarks": [
+          {
+            "id": "m50",
+            "startLine": 1,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "m52",
+            "startLine": 3,
+            "endLine": 3,
+            "state": "question",
+            "textHash": "sha256:8b5b9db0c13db24256c829aa364aa90c6d2eba318b9232a4ab9313b954d3555f",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "m51",
+            "startLine": 4,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:04efaf080f5a3e74e1c29d1ca6a48569382cbbcd324e8d59d2b83ef21c039f00",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 1,
+              "endLine": 4,
+              "state": "reviewed",
+              "textHash": "sha256:c2fa7d384065e108cf8746af983dfe308f3cc709631df3f2615d450e1f07fd0d",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "savedLines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m50",
+            "startLine": 1,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "m52",
+            "startLine": 3,
+            "endLine": 3,
+            "state": "question",
+            "textHash": "sha256:8b5b9db0c13db24256c829aa364aa90c6d2eba318b9232a4ab9313b954d3555f",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "m51",
+            "startLine": 4,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:04efaf080f5a3e74e1c29d1ca6a48569382cbbcd324e8d59d2b83ef21c039f00",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    }
+  ]
+}

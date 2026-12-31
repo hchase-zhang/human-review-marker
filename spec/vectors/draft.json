@@ -1,0 +1,690 @@
+{
+  "version": 1,
+  "description": "In-memory mark draft lifecycle and base/local id tracking for dirty documents.",
+  "cases": [
+    {
+      "name": "copies baseline marks and records their ids as base ids",
+      "operation": "create-mark-draft",
+      "input": {
+        "baselineMarks": [
+          {
+            "id": "m1",
+            "startLine": 1,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "m2",
+            "startLine": 4,
+            "endLine": 4,
+            "state": "question",
+            "textHash": "sha256:04efaf080f5a3e74e1c29d1ca6a48569382cbbcd324e8d59d2b83ef21c039f00",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 1,
+              "endLine": 2,
+              "state": "reviewed",
+              "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            },
+            {
+              "id": "m2",
+              "startLine": 4,
+              "endLine": 4,
+              "state": "question",
+              "textHash": "sha256:04efaf080f5a3e74e1c29d1ca6a48569382cbbcd324e8d59d2b83ef21c039f00",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1",
+            "m2"
+          ],
+          "localIds": []
+        }
+      }
+    },
+    {
+      "name": "creates an empty draft for no baseline marks",
+      "operation": "create-mark-draft",
+      "input": {
+        "baselineMarks": []
+      },
+      "expected": {
+        "draft": {
+          "marks": [],
+          "baseIds": [],
+          "localIds": []
+        }
+      }
+    },
+    {
+      "name": "preserves baseline mark order while sorting base ids",
+      "operation": "create-mark-draft",
+      "input": {
+        "baselineMarks": [
+          {
+            "id": "z",
+            "startLine": 4,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:04efaf080f5a3e74e1c29d1ca6a48569382cbbcd324e8d59d2b83ef21c039f00",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "a",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "draft": {
+          "marks": [
+            {
+              "id": "z",
+              "startLine": 4,
+              "endLine": 4,
+              "state": "reviewed",
+              "textHash": "sha256:04efaf080f5a3e74e1c29d1ca6a48569382cbbcd324e8d59d2b83ef21c039f00",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            },
+            {
+              "id": "a",
+              "startLine": 0,
+              "endLine": 0,
+              "state": "reviewed",
+              "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "a",
+            "z"
+          ],
+          "localIds": []
+        }
+      }
+    },
+    {
+      "name": "shifts marks and keeps base ids when lines are inserted above",
+      "operation": "apply-draft-changes",
+      "input": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 2,
+              "endLine": 3,
+              "state": "reviewed",
+              "textHash": "sha256:43fc3d02ea6e854a19e994c75467d8163dde2464c83a12a5c56c59f47f75e253",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "changes": [
+          {
+            "startLine": 0,
+            "startCharacter": 0,
+            "endLine": 0,
+            "endCharacter": 0,
+            "text": "// inserted\n"
+          }
+        ],
+        "linesAfter": [
+          "// inserted",
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 3,
+              "endLine": 4,
+              "state": "reviewed",
+              "textHash": "sha256:43fc3d02ea6e854a19e994c75467d8163dde2464c83a12a5c56c59f47f75e253",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        }
+      }
+    },
+    {
+      "name": "invalidates the whole block when an edit touches a marked line",
+      "operation": "apply-draft-changes",
+      "input": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 2,
+              "endLine": 3,
+              "state": "reviewed",
+              "textHash": "sha256:43fc3d02ea6e854a19e994c75467d8163dde2464c83a12a5c56c59f47f75e253",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "changes": [
+          {
+            "startLine": 3,
+            "startCharacter": 0,
+            "endLine": 3,
+            "endCharacter": 5,
+            "text": "three changed"
+          }
+        ],
+        "linesAfter": [
+          "zero",
+          "one",
+          "two",
+          "three changed",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "draft": {
+          "marks": [],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        }
+      }
+    },
+    {
+      "name": "does not revive an invalidated mark when undo restores the original text",
+      "operation": "apply-draft-changes",
+      "input": {
+        "draft": {
+          "marks": [],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "changes": [
+          {
+            "startLine": 2,
+            "startCharacter": 0,
+            "endLine": 2,
+            "endCharacter": 3,
+            "text": "two"
+          }
+        ],
+        "linesAfter": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "draft": {
+          "marks": [],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        }
+      }
+    },
+    {
+      "name": "keeps local ids unchanged when applying text changes",
+      "operation": "apply-draft-changes",
+      "input": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 1,
+              "endLine": 2,
+              "state": "reviewed",
+              "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            },
+            {
+              "id": "m10",
+              "startLine": 4,
+              "endLine": 4,
+              "state": "question",
+              "textHash": "sha256:04efaf080f5a3e74e1c29d1ca6a48569382cbbcd324e8d59d2b83ef21c039f00",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": [
+            "m10"
+          ]
+        },
+        "changes": [
+          {
+            "startLine": 0,
+            "startCharacter": 0,
+            "endLine": 0,
+            "endCharacter": 0,
+            "text": "top\n"
+          }
+        ],
+        "linesAfter": [
+          "top",
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ]
+      },
+      "expected": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 2,
+              "endLine": 3,
+              "state": "reviewed",
+              "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            },
+            {
+              "id": "m10",
+              "startLine": 5,
+              "endLine": 5,
+              "state": "question",
+              "textHash": "sha256:04efaf080f5a3e74e1c29d1ca6a48569382cbbcd324e8d59d2b83ef21c039f00",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": [
+            "m10"
+          ]
+        }
+      }
+    },
+    {
+      "name": "records newly created mark ids in local ids",
+      "operation": "mark-range-in-draft",
+      "input": {
+        "draft": {
+          "marks": [],
+          "baseIds": [],
+          "localIds": []
+        },
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "startLine": 1,
+        "endLine": 2,
+        "state": "reviewed",
+        "now": "2026-12-27T10:00:00.000Z",
+        "newIds": [
+          "m5"
+        ]
+      },
+      "expected": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m5",
+              "startLine": 1,
+              "endLine": 2,
+              "state": "reviewed",
+              "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [],
+          "localIds": [
+            "m5"
+          ]
+        }
+      }
+    },
+    {
+      "name": "records split piece ids and the new mark id in local ids while keeping base ids",
+      "operation": "mark-range-in-draft",
+      "input": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 1,
+              "endLine": 4,
+              "state": "reviewed",
+              "textHash": "sha256:c2fa7d384065e108cf8746af983dfe308f3cc709631df3f2615d450e1f07fd0d",
+              "markedAt": "2026-12-26T09:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "startLine": 2,
+        "endLine": 3,
+        "state": "question",
+        "now": "2026-12-27T10:00:00.000Z",
+        "newIds": [
+          "m10",
+          "m11",
+          "m12"
+        ]
+      },
+      "expected": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m10",
+              "startLine": 1,
+              "endLine": 1,
+              "state": "reviewed",
+              "textHash": "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+              "markedAt": "2026-12-26T09:00:00.000Z"
+            },
+            {
+              "id": "m12",
+              "startLine": 2,
+              "endLine": 3,
+              "state": "question",
+              "textHash": "sha256:43fc3d02ea6e854a19e994c75467d8163dde2464c83a12a5c56c59f47f75e253",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            },
+            {
+              "id": "m11",
+              "startLine": 4,
+              "endLine": 4,
+              "state": "reviewed",
+              "textHash": "sha256:04efaf080f5a3e74e1c29d1ca6a48569382cbbcd324e8d59d2b83ef21c039f00",
+              "markedAt": "2026-12-26T09:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": [
+            "m10",
+            "m11",
+            "m12"
+          ]
+        }
+      }
+    },
+    {
+      "name": "does not add local ids when the marked range is already covered by the same state",
+      "operation": "mark-range-in-draft",
+      "input": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 1,
+              "endLine": 3,
+              "state": "reviewed",
+              "textHash": "sha256:058053d87c818d699cde0f00d670bca0e1c6ad857caa9758ea6a556d7c64fcee",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "startLine": 2,
+        "endLine": 2,
+        "state": "reviewed",
+        "now": "2026-12-27T10:00:00.000Z",
+        "newIds": []
+      },
+      "expected": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 1,
+              "endLine": 3,
+              "state": "reviewed",
+              "textHash": "sha256:058053d87c818d699cde0f00d670bca0e1c6ad857caa9758ea6a556d7c64fcee",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        }
+      }
+    },
+    {
+      "name": "assigns fresh local ids to both pieces when splitting a baseline mark",
+      "operation": "clear-range-in-draft",
+      "input": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 1,
+              "endLine": 4,
+              "state": "reviewed",
+              "textHash": "sha256:c2fa7d384065e108cf8746af983dfe308f3cc709631df3f2615d450e1f07fd0d",
+              "markedAt": "2026-12-26T09:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": []
+        },
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "startLine": 2,
+        "endLine": 2,
+        "newIds": [
+          "c10",
+          "c11"
+        ]
+      },
+      "expected": {
+        "draft": {
+          "marks": [
+            {
+              "id": "c10",
+              "startLine": 1,
+              "endLine": 1,
+              "state": "reviewed",
+              "textHash": "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+              "markedAt": "2026-12-26T09:00:00.000Z"
+            },
+            {
+              "id": "c11",
+              "startLine": 3,
+              "endLine": 4,
+              "state": "reviewed",
+              "textHash": "sha256:c5c7ff1b50a783bbad2d3f818af9fd1ee28a981e76a2d9cc5b6011b15f1ad132",
+              "markedAt": "2026-12-26T09:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": [
+            "c10",
+            "c11"
+          ]
+        }
+      }
+    },
+    {
+      "name": "removes a local mark without changing base or local ids",
+      "operation": "clear-range-in-draft",
+      "input": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 1,
+              "endLine": 2,
+              "state": "reviewed",
+              "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            },
+            {
+              "id": "m10",
+              "startLine": 4,
+              "endLine": 4,
+              "state": "question",
+              "textHash": "sha256:04efaf080f5a3e74e1c29d1ca6a48569382cbbcd324e8d59d2b83ef21c039f00",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": [
+            "m10"
+          ]
+        },
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "startLine": 4,
+        "endLine": 4,
+        "newIds": []
+      },
+      "expected": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 1,
+              "endLine": 2,
+              "state": "reviewed",
+              "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": [
+            "m10"
+          ]
+        }
+      }
+    },
+    {
+      "name": "drops all marks while keeping base and local ids",
+      "operation": "clear-all-in-draft",
+      "input": {
+        "draft": {
+          "marks": [
+            {
+              "id": "m1",
+              "startLine": 1,
+              "endLine": 2,
+              "state": "reviewed",
+              "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            },
+            {
+              "id": "m10",
+              "startLine": 4,
+              "endLine": 4,
+              "state": "question",
+              "textHash": "sha256:04efaf080f5a3e74e1c29d1ca6a48569382cbbcd324e8d59d2b83ef21c039f00",
+              "markedAt": "2026-12-27T10:00:00.000Z"
+            }
+          ],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": [
+            "m10"
+          ]
+        }
+      },
+      "expected": {
+        "draft": {
+          "marks": [],
+          "baseIds": [
+            "m1"
+          ],
+          "localIds": [
+            "m10"
+          ]
+        }
+      }
+    }
+  ]
+}

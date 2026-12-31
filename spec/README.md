@@ -7,6 +7,11 @@ Review Marker implementation.
 
 - [`marks.schema.json`](marks.schema.json) — JSON Schema for
   `.human-review-marker/marks.json` (format version 1).
+- [`vectors/README.md`](vectors/README.md) — behavior contract and
+  cross-language test vectors (vector format version 1) covering hashing,
+  document state, edit transforms, mark commands, selection ranges, path and
+  cleanup decisions, drafts, save merging, and marks-file
+  parsing/serialization.
 
 ## Storage contract
 
@@ -15,10 +20,29 @@ Review Marker implementation.
 - **Encoding:** UTF-8 JSON. Line numbers are 0-based and inclusive.
 - **File keys:** workspace-folder-relative POSIX paths (`/` separators);
   implementations must normalize platform path separators.
-- **Text hash:** `sha256:<hex>` over the marked lines joined with `\n`, with no
-  trailing newline. Compute it from UTF-8 line text with line endings removed.
+- **Line text extraction:** to produce the line array of a source file or
+  buffer, strip one leading U+FEFF (BOM) if present and convert every CRLF or
+  lone CR to LF; a BOM anywhere else is preserved. Split the normalized text on
+  LF: empty text yields one empty line, and text ending in LF yields a trailing
+  empty line. Clean/dirty comparison uses the same BOM and line-ending
+  normalization on the two texts without splitting.
+- **Text hash:** `sha256:<hex>` (64 lowercase hex digits) over the marked lines
+  joined with `\n`, with no trailing newline, computed from the line text above
+  as UTF-8.
 - **State:** `reviewed` or `question`.
 - **Version:** currently `1`. Consumers should reject files whose `version`
   they do not support instead of guessing.
+- **Parsing:** reject invalid JSON, non-object roots, unsupported root
+  properties (only `version` and `files` are allowed), a `version` other than
+  `1`, and a non-object `files`. Silently drop malformed file entries,
+  malformed marks, values whose `textHash` does not match
+  `^sha256:[0-9a-f]{64}$`, values whose `markedAt` is not a valid RFC 3339
+  date-time, empty file entries, and later marks overlapping an earlier mark
+  after sorting.
+- **Canonical serialization:** sort file keys; omit file entries with no
+  marks; sort each file's marks by `startLine` then `endLine`; emit mark fields
+  in the order `id`, `startLine`, `endLine`, `state`, `textHash`, `markedAt`;
+  use two-space indentation and a trailing newline. The exact byte sequence is
+  part of the contract (see `spec/vectors/schema.json`).
 - **Local only:** the `.human-review-marker/` directory is ignored by this
   repository's `.gitignore` and is not synced or uploaded by any plugin.

@@ -1,0 +1,190 @@
+{
+  "version": 1,
+  "description": "Workspace path classification, rename mapping, and external stale-mark pruning decisions.",
+  "cases": [
+    {
+      "name": "matches the marks storage directory itself",
+      "operation": "is-marks-storage-path",
+      "input": { "relativePath": ".human-review-marker" },
+      "expected": { "result": true }
+    },
+    {
+      "name": "matches the marks file inside the storage directory",
+      "operation": "is-marks-storage-path",
+      "input": { "relativePath": ".human-review-marker/marks.json" },
+      "expected": { "result": true }
+    },
+    {
+      "name": "matches nested files inside the storage directory",
+      "operation": "is-marks-storage-path",
+      "input": { "relativePath": ".human-review-marker/nested/file.json" },
+      "expected": { "result": true }
+    },
+    {
+      "name": "does not match a regular source path",
+      "operation": "is-marks-storage-path",
+      "input": { "relativePath": "src/sample.ts" },
+      "expected": { "result": false }
+    },
+    {
+      "name": "does not match a top-level file whose name contains the storage directory name",
+      "operation": "is-marks-storage-path",
+      "input": { "relativePath": "human-review-marker.ts" },
+      "expected": { "result": false }
+    },
+    {
+      "name": "does not match a directory sharing only the storage directory prefix",
+      "operation": "is-marks-storage-path",
+      "input": { "relativePath": ".human-review-marker-notes/file.md" },
+      "expected": { "result": false }
+    },
+    {
+      "name": "does not match a nested directory that looks like the storage directory",
+      "operation": "is-marks-storage-path",
+      "input": { "relativePath": "src/.human-review-marker/marks.json" },
+      "expected": { "result": false }
+    },
+    {
+      "name": "path at or under matches the exact path",
+      "operation": "is-path-at-or-under",
+      "input": { "filePath": "src/deleted.ts", "basePath": "src/deleted.ts" },
+      "expected": { "result": true }
+    },
+    {
+      "name": "path at or under matches nested files under a directory",
+      "operation": "is-path-at-or-under",
+      "input": { "filePath": "src/dir/nested/file.ts", "basePath": "src/dir" },
+      "expected": { "result": true }
+    },
+    {
+      "name": "path at or under matches a path nested under a file-like path",
+      "operation": "is-path-at-or-under",
+      "input": { "filePath": "src/deleted.ts/index.ts", "basePath": "src/deleted.ts" },
+      "expected": { "result": true }
+    },
+    {
+      "name": "path at or under rejects a path sharing only a name prefix",
+      "operation": "is-path-at-or-under",
+      "input": { "filePath": "src/deleted.ts.bak", "basePath": "src/deleted.ts" },
+      "expected": { "result": false }
+    },
+    {
+      "name": "path at or under rejects a sibling directory sharing a prefix",
+      "operation": "is-path-at-or-under",
+      "input": { "filePath": "src/dir2/file.ts", "basePath": "src/dir" },
+      "expected": { "result": false }
+    },
+    {
+      "name": "path at or under rejects an ancestor path",
+      "operation": "is-path-at-or-under",
+      "input": { "filePath": "src/file.ts", "basePath": "src/dir" },
+      "expected": { "result": false }
+    },
+    {
+      "name": "rename mapping maps an exact file rename",
+      "operation": "map-relative-path-under-rename",
+      "input": { "relativePath": "src/a.ts", "oldRelativePath": "src/a.ts", "newRelativePath": "src/b.ts" },
+      "expected": { "result": "src/b.ts" }
+    },
+    {
+      "name": "rename mapping maps a file nested under a renamed directory",
+      "operation": "map-relative-path-under-rename",
+      "input": { "relativePath": "src/a.ts", "oldRelativePath": "src", "newRelativePath": "src-new" },
+      "expected": { "result": "src-new/a.ts" }
+    },
+    {
+      "name": "rename mapping maps deeply nested files under a moved directory",
+      "operation": "map-relative-path-under-rename",
+      "input": { "relativePath": "src/nested/b.ts", "oldRelativePath": "src", "newRelativePath": "dest/lib" },
+      "expected": { "result": "dest/lib/nested/b.ts" }
+    },
+    {
+      "name": "rename mapping does not match a sibling directory sharing a prefix",
+      "operation": "map-relative-path-under-rename",
+      "input": { "relativePath": "dir2/a.ts", "oldRelativePath": "dir", "newRelativePath": "renamed" },
+      "expected": { "result": null }
+    },
+    {
+      "name": "rename mapping does not match a directory name containing the old name as a prefix",
+      "operation": "map-relative-path-under-rename",
+      "input": { "relativePath": "dir.bak/a.ts", "oldRelativePath": "dir", "newRelativePath": "renamed" },
+      "expected": { "result": null }
+    },
+    {
+      "name": "rename mapping does not match unrelated paths",
+      "operation": "map-relative-path-under-rename",
+      "input": { "relativePath": "other/a.ts", "oldRelativePath": "dir", "newRelativePath": "renamed" },
+      "expected": { "result": null }
+    },
+    {
+      "name": "rename mapping is case-sensitive when rejecting a match",
+      "operation": "map-relative-path-under-rename",
+      "input": { "relativePath": "Dir/a.ts", "oldRelativePath": "dir", "newRelativePath": "renamed" },
+      "expected": { "result": null }
+    },
+    {
+      "name": "rename mapping is case-sensitive when accepting a match",
+      "operation": "map-relative-path-under-rename",
+      "input": { "relativePath": "Dir/a.ts", "oldRelativePath": "Dir", "newRelativePath": "renamed" },
+      "expected": { "result": "renamed/a.ts" }
+    },
+    {
+      "name": "prunes an unopened source file that has marks",
+      "operation": "should-prune-stale-marks",
+      "input": { "relativePath": "src/sample.ts", "hasMarks": true },
+      "expected": { "result": true }
+    },
+    {
+      "name": "skips files without marks",
+      "operation": "should-prune-stale-marks",
+      "input": { "relativePath": "src/sample.ts", "hasMarks": false },
+      "expected": { "result": false }
+    },
+    {
+      "name": "skips marks storage files",
+      "operation": "should-prune-stale-marks",
+      "input": { "relativePath": ".human-review-marker/marks.json", "hasMarks": true },
+      "expected": { "result": false }
+    },
+    {
+      "name": "skips marks storage files even when the open document is clean",
+      "operation": "should-prune-stale-marks",
+      "input": {
+        "relativePath": ".human-review-marker/marks.json",
+        "hasMarks": true,
+        "document": { "isDirty": false, "bufferText": "same", "sourceText": "same" }
+      },
+      "expected": { "result": false }
+    },
+    {
+      "name": "freezes pruning for an open dirty document",
+      "operation": "should-prune-stale-marks",
+      "input": {
+        "relativePath": "src/sample.ts",
+        "hasMarks": true,
+        "document": { "isDirty": true, "bufferText": "same", "sourceText": "same" }
+      },
+      "expected": { "result": false }
+    },
+    {
+      "name": "freezes pruning while the open buffer differs from the source file",
+      "operation": "should-prune-stale-marks",
+      "input": {
+        "relativePath": "src/sample.ts",
+        "hasMarks": true,
+        "document": { "isDirty": false, "bufferText": "old buffer", "sourceText": "new source" }
+      },
+      "expected": { "result": false }
+    },
+    {
+      "name": "prunes an open clean document whose normalized buffer matches the source",
+      "operation": "should-prune-stale-marks",
+      "input": {
+        "relativePath": "src/sample.ts",
+        "hasMarks": true,
+        "document": { "isDirty": false, "bufferText": "\uFEFFsame\r\n", "sourceText": "same\n" }
+      },
+      "expected": { "result": true }
+    }
+  ]
+}

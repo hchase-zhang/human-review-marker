@@ -1,0 +1,478 @@
+{
+  "version": 1,
+  "description": "Document text normalization, clean/dirty state, and whole-line diff conversion.",
+  "cases": [
+    {
+      "name": "strips only a leading BOM and converts CRLF and CR to LF",
+      "operation": "normalize-text-for-comparison",
+      "input": {
+        "text": "﻿a\r\nb\rc﻿"
+      },
+      "expected": {
+        "text": "a\nb\nc﻿"
+      }
+    },
+    {
+      "name": "leaves plain LF text unchanged",
+      "operation": "normalize-text-for-comparison",
+      "input": {
+        "text": "a\nb\n"
+      },
+      "expected": {
+        "text": "a\nb\n"
+      }
+    },
+    {
+      "name": "strips a leading BOM from an otherwise empty text",
+      "operation": "normalize-text-for-comparison",
+      "input": {
+        "text": "﻿"
+      },
+      "expected": {
+        "text": ""
+      }
+    },
+    {
+      "name": "strips BOM and normalizes CRLF and CR before splitting",
+      "operation": "split-source-text-lines",
+      "input": {
+        "sourceText": "﻿a\r\nb\rc\n"
+      },
+      "expected": {
+        "lines": [
+          "a",
+          "b",
+          "c",
+          ""
+        ]
+      }
+    },
+    {
+      "name": "returns one empty line for an empty file",
+      "operation": "split-source-text-lines",
+      "input": {
+        "sourceText": ""
+      },
+      "expected": {
+        "lines": [
+          ""
+        ]
+      }
+    },
+    {
+      "name": "keeps a trailing empty line when the file ends with a newline",
+      "operation": "split-source-text-lines",
+      "input": {
+        "sourceText": "a\nb\n"
+      },
+      "expected": {
+        "lines": [
+          "a",
+          "b",
+          ""
+        ]
+      }
+    },
+    {
+      "name": "keeps a single line without a trailing newline",
+      "operation": "split-source-text-lines",
+      "input": {
+        "sourceText": "single"
+      },
+      "expected": {
+        "lines": [
+          "single"
+        ]
+      }
+    },
+    {
+      "name": "clean when not dirty and texts match",
+      "operation": "resolve-document-state",
+      "input": {
+        "isDirty": false,
+        "bufferText": "const a = 1;\nconst b = 2;\n",
+        "sourceText": "const a = 1;\nconst b = 2;\n"
+      },
+      "expected": {
+        "state": "clean"
+      }
+    },
+    {
+      "name": "dirty when unsaved changes exist even if text matches",
+      "operation": "resolve-document-state",
+      "input": {
+        "isDirty": true,
+        "bufferText": "same",
+        "sourceText": "same"
+      },
+      "expected": {
+        "state": "dirty"
+      }
+    },
+    {
+      "name": "dirty when buffer differs from source",
+      "operation": "resolve-document-state",
+      "input": {
+        "isDirty": false,
+        "bufferText": "const a = 1;\n",
+        "sourceText": "const a = 2;\n"
+      },
+      "expected": {
+        "state": "dirty"
+      }
+    },
+    {
+      "name": "ignores a leading BOM on either side",
+      "operation": "resolve-document-state",
+      "input": {
+        "isDirty": false,
+        "bufferText": "﻿const a = 1;\n",
+        "sourceText": "const a = 1;\n"
+      },
+      "expected": {
+        "state": "clean"
+      }
+    },
+    {
+      "name": "treats CRLF and CR line endings as equivalent to LF",
+      "operation": "resolve-document-state",
+      "input": {
+        "isDirty": false,
+        "bufferText": "a\r\nb\r\n",
+        "sourceText": "a\nb\n"
+      },
+      "expected": {
+        "state": "clean"
+      }
+    },
+    {
+      "name": "does not hide content differences after normalization",
+      "operation": "resolve-document-state",
+      "input": {
+        "isDirty": false,
+        "bufferText": "﻿a\r\nb",
+        "sourceText": "a\nb\n"
+      },
+      "expected": {
+        "state": "dirty"
+      }
+    },
+    {
+      "name": "identical line arrays produce no changes",
+      "operation": "compute-line-changes",
+      "input": {
+        "beforeLines": [
+          "a",
+          "b",
+          "c"
+        ],
+        "afterLines": [
+          "a",
+          "b",
+          "c"
+        ]
+      },
+      "expected": {
+        "changes": []
+      }
+    },
+    {
+      "name": "identical single empty lines produce no changes",
+      "operation": "compute-line-changes",
+      "input": {
+        "beforeLines": [
+          ""
+        ],
+        "afterLines": [
+          ""
+        ]
+      },
+      "expected": {
+        "changes": []
+      }
+    },
+    {
+      "name": "empty line arrays produce no changes",
+      "operation": "compute-line-changes",
+      "input": {
+        "beforeLines": [],
+        "afterLines": []
+      },
+      "expected": {
+        "changes": []
+      }
+    },
+    {
+      "name": "inserts a whole line at the top",
+      "operation": "compute-line-changes",
+      "input": {
+        "beforeLines": [
+          "a",
+          "b",
+          "c",
+          ""
+        ],
+        "afterLines": [
+          "// unsaved",
+          "a",
+          "b",
+          "c",
+          ""
+        ]
+      },
+      "expected": {
+        "changes": [
+          {
+            "startLine": 0,
+            "startCharacter": 0,
+            "endLine": 0,
+            "endCharacter": 0,
+            "text": "// unsaved\n"
+          }
+        ]
+      }
+    },
+    {
+      "name": "deletes a block of lines at the top",
+      "operation": "compute-line-changes",
+      "input": {
+        "beforeLines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four"
+        ],
+        "afterLines": [
+          "two",
+          "three",
+          "four"
+        ]
+      },
+      "expected": {
+        "changes": [
+          {
+            "startLine": 0,
+            "startCharacter": 0,
+            "endLine": 2,
+            "endCharacter": 0,
+            "text": ""
+          }
+        ]
+      }
+    },
+    {
+      "name": "replaces a single line",
+      "operation": "compute-line-changes",
+      "input": {
+        "beforeLines": [
+          "a",
+          "b",
+          "c"
+        ],
+        "afterLines": [
+          "a",
+          "B",
+          "c"
+        ]
+      },
+      "expected": {
+        "changes": [
+          {
+            "startLine": 1,
+            "startCharacter": 0,
+            "endLine": 2,
+            "endCharacter": 0,
+            "text": "B\n"
+          }
+        ]
+      }
+    },
+    {
+      "name": "groups adjacent replaced lines into one hunk",
+      "operation": "compute-line-changes",
+      "input": {
+        "beforeLines": [
+          "a",
+          "b",
+          "c",
+          "d"
+        ],
+        "afterLines": [
+          "a",
+          "B",
+          "C",
+          "d"
+        ]
+      },
+      "expected": {
+        "changes": [
+          {
+            "startLine": 1,
+            "startCharacter": 0,
+            "endLine": 3,
+            "endCharacter": 0,
+            "text": "B\nC\n"
+          }
+        ]
+      }
+    },
+    {
+      "name": "inserts multiple lines in the middle",
+      "operation": "compute-line-changes",
+      "input": {
+        "beforeLines": [
+          "a",
+          "b",
+          "c"
+        ],
+        "afterLines": [
+          "a",
+          "x",
+          "y",
+          "b",
+          "c"
+        ]
+      },
+      "expected": {
+        "changes": [
+          {
+            "startLine": 1,
+            "startCharacter": 0,
+            "endLine": 1,
+            "endCharacter": 0,
+            "text": "x\ny\n"
+          }
+        ]
+      }
+    },
+    {
+      "name": "replaces one line with multiple lines",
+      "operation": "compute-line-changes",
+      "input": {
+        "beforeLines": [
+          "a",
+          "b",
+          "c"
+        ],
+        "afterLines": [
+          "a",
+          "B1",
+          "B2",
+          "c"
+        ]
+      },
+      "expected": {
+        "changes": [
+          {
+            "startLine": 1,
+            "startCharacter": 0,
+            "endLine": 2,
+            "endCharacter": 0,
+            "text": "B1\nB2\n"
+          }
+        ]
+      }
+    },
+    {
+      "name": "deletes a trailing empty line",
+      "operation": "compute-line-changes",
+      "input": {
+        "beforeLines": [
+          "a",
+          "b",
+          ""
+        ],
+        "afterLines": [
+          "a",
+          "b"
+        ]
+      },
+      "expected": {
+        "changes": [
+          {
+            "startLine": 2,
+            "startCharacter": 0,
+            "endLine": 3,
+            "endCharacter": 0,
+            "text": ""
+          }
+        ]
+      }
+    },
+    {
+      "name": "inserts an empty line into an empty document",
+      "operation": "compute-line-changes",
+      "input": {
+        "beforeLines": [],
+        "afterLines": [
+          ""
+        ]
+      },
+      "expected": {
+        "changes": [
+          {
+            "startLine": 0,
+            "startCharacter": 0,
+            "endLine": 0,
+            "endCharacter": 0,
+            "text": "\n"
+          }
+        ]
+      }
+    },
+    {
+      "name": "deletes the only empty line from a document",
+      "operation": "compute-line-changes",
+      "input": {
+        "beforeLines": [
+          ""
+        ],
+        "afterLines": []
+      },
+      "expected": {
+        "changes": [
+          {
+            "startLine": 0,
+            "startCharacter": 0,
+            "endLine": 1,
+            "endCharacter": 0,
+            "text": ""
+          }
+        ]
+      }
+    },
+    {
+      "name": "resolves ambiguous line moves deterministically",
+      "operation": "compute-line-changes",
+      "input": {
+        "beforeLines": [
+          "b",
+          "a"
+        ],
+        "afterLines": [
+          "a",
+          "b"
+        ]
+      },
+      "expected": {
+        "changes": [
+          {
+            "startLine": 0,
+            "startCharacter": 0,
+            "endLine": 1,
+            "endCharacter": 0,
+            "text": ""
+          },
+          {
+            "startLine": 2,
+            "startCharacter": 0,
+            "endLine": 2,
+            "endCharacter": 0,
+            "text": "b\n"
+          }
+        ]
+      }
+    }
+  ]
+}

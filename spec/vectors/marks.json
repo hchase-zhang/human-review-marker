@@ -1,0 +1,1295 @@
+{
+  "version": 1,
+  "description": "Mark validation, normalization, state changes, and range clearing.",
+  "cases": [
+    {
+      "name": "keeps marks whose text hash matches and drops stale ones",
+      "operation": "validate-marks-against-lines",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:82d9b71108a930754ffd5c78a7b2c6566c386525ec9402794bea9d248acf5f92",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "m2",
+            "startLine": 2,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:b1c0a568c674f84f363bc27da19809a561c19244352ec7f06d21081c9ce372ac",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:82d9b71108a930754ffd5c78a7b2c6566c386525ec9402794bea9d248acf5f92",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "drops marks with negative, reversed, or out-of-bounds ranges",
+      "operation": "validate-marks-against-lines",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "m-out",
+            "startLine": 0,
+            "endLine": 6,
+            "state": "reviewed",
+            "textHash": "sha256:82d9b71108a930754ffd5c78a7b2c6566c386525ec9402794bea9d248acf5f92",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "m-reversed",
+            "startLine": 3,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:82d9b71108a930754ffd5c78a7b2c6566c386525ec9402794bea9d248acf5f92",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "m-negative",
+            "startLine": -1,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "m-ok",
+            "startLine": 1,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m-ok",
+            "startLine": 1,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "preserves input order and does not sort",
+      "operation": "validate-marks-against-lines",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "z",
+            "startLine": 4,
+            "endLine": 5,
+            "state": "reviewed",
+            "textHash": "sha256:b3eaea502b3d5cffbd6c98df9dad737b3f9cbebba119143de8ffa0a6c58b280d",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "a",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "z",
+            "startLine": 4,
+            "endLine": 5,
+            "state": "reviewed",
+            "textHash": "sha256:b3eaea502b3d5cffbd6c98df9dad737b3f9cbebba119143de8ffa0a6c58b280d",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "a",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "drops every mark for an empty line array",
+      "operation": "validate-marks-against-lines",
+      "input": {
+        "lines": [],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "marks": []
+      }
+    },
+    {
+      "name": "sorts marks and keeps adjacent same-state blocks separate",
+      "operation": "normalize-marks",
+      "input": {
+        "lines": [
+          "a",
+          "b",
+          "c",
+          "d",
+          "e",
+          "f"
+        ],
+        "marks": [
+          {
+            "id": "b",
+            "startLine": 3,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:e370fce9e91ab0ef020d541e6f6de8afde498be3222da75093d2e051a59990d4",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "a",
+            "startLine": 0,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:7e18f737311b2dc3b2f269dd78396b0351f14fb66efa879f768cb23181883c78",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "c",
+            "startLine": 2,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:2e7d2c03a9507ae265ecf5b5356885a53393a2029d241394997265a1a25aefc6",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "a",
+            "startLine": 0,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:7e18f737311b2dc3b2f269dd78396b0351f14fb66efa879f768cb23181883c78",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "c",
+            "startLine": 2,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:2e7d2c03a9507ae265ecf5b5356885a53393a2029d241394997265a1a25aefc6",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "b",
+            "startLine": 3,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:e370fce9e91ab0ef020d541e6f6de8afde498be3222da75093d2e051a59990d4",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "trims the overlapping head of the later mark and recomputes only its hash",
+      "operation": "normalize-marks",
+      "input": {
+        "lines": [
+          "a",
+          "b",
+          "c",
+          "d",
+          "e",
+          "f"
+        ],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:ea7fb08b7a2dc4619ffb7c7bb38d95a2047935fa165d71b12efd3852a2e6d0cc",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "m2",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:08b6da972fa88b0018ae51ddae90a737b5459116b4ce7c669d80321123a14c72",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:ea7fb08b7a2dc4619ffb7c7bb38d95a2047935fa165d71b12efd3852a2e6d0cc",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "m2",
+            "startLine": 3,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:e370fce9e91ab0ef020d541e6f6de8afde498be3222da75093d2e051a59990d4",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "drops a later mark that is fully covered",
+      "operation": "normalize-marks",
+      "input": {
+        "lines": [
+          "a",
+          "b",
+          "c",
+          "d",
+          "e",
+          "f"
+        ],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:dbbc47f2a90b02153a78630eb0341612800f530bd3ae6dda5504e60ffbc64018",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "m2",
+            "startLine": 2,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:fad9fc0826cf3f983d1c4639fa49795f0f48eed9df1a26a4ca47371126e258b5",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:dbbc47f2a90b02153a78630eb0341612800f530bd3ae6dda5504e60ffbc64018",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "drops marks with negative, reversed, or out-of-bounds ranges",
+      "operation": "normalize-marks",
+      "input": {
+        "lines": [
+          "a",
+          "b"
+        ],
+        "marks": [
+          {
+            "id": "out",
+            "startLine": 0,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:7e18f737311b2dc3b2f269dd78396b0351f14fb66efa879f768cb23181883c78",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "reversed",
+            "startLine": 1,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "negative",
+            "startLine": -1,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "keep",
+            "startLine": 0,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:7e18f737311b2dc3b2f269dd78396b0351f14fb66efa879f768cb23181883c78",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "keep",
+            "startLine": 0,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:7e18f737311b2dc3b2f269dd78396b0351f14fb66efa879f768cb23181883c78",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "preserves an unchanged mark hash even when it no longer matches the lines",
+      "operation": "normalize-marks",
+      "input": {
+        "lines": [
+          "a",
+          "b"
+        ],
+        "marks": [
+          {
+            "id": "stale",
+            "startLine": 0,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:7189f905713aa22fc9a4f04899b75195ac64acc602576b78b6c5f97440b1e86e",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "stale",
+            "startLine": 0,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:7189f905713aa22fc9a4f04899b75195ac64acc602576b78b6c5f97440b1e86e",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "keeps the shorter mark first when two marks start on the same line",
+      "operation": "normalize-marks",
+      "input": {
+        "lines": [
+          "a",
+          "b",
+          "c",
+          "d",
+          "e",
+          "f"
+        ],
+        "marks": [
+          {
+            "id": "long",
+            "startLine": 1,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:6ea5e3e53114bdd0aee78468ca83352214bdc29b8117bd29495e18712fa0fa8e",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "short",
+            "startLine": 1,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "short",
+            "startLine": 1,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:3e23e8160039594a33894f6564e1b1348bbd7a0088d42c4acb73eeaed59c009d",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "long",
+            "startLine": 2,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:fad9fc0826cf3f983d1c4639fa49795f0f48eed9df1a26a4ca47371126e258b5",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "creates a reviewed mark using the supplied id and timestamp",
+      "operation": "apply-mark-state",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [],
+        "startLine": 1,
+        "endLine": 2,
+        "state": "reviewed",
+        "now": "2026-12-27T10:00:00.000Z",
+        "newIds": [
+          "m1"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 1,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "creates a question mark",
+      "operation": "apply-mark-state",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [],
+        "startLine": 2,
+        "endLine": 3,
+        "state": "question",
+        "now": "2026-12-27T10:00:00.000Z",
+        "newIds": [
+          "q1"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "q1",
+            "startLine": 2,
+            "endLine": 3,
+            "state": "question",
+            "textHash": "sha256:43fc3d02ea6e854a19e994c75467d8163dde2464c83a12a5c56c59f47f75e253",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "is a no-op when the range is already fully covered by the same state",
+      "operation": "apply-mark-state",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 1,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:058053d87c818d699cde0f00d670bca0e1c6ad857caa9758ea6a556d7c64fcee",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ],
+        "startLine": 2,
+        "endLine": 2,
+        "state": "reviewed",
+        "now": "2026-12-27T10:00:00.000Z",
+        "newIds": []
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 1,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:058053d87c818d699cde0f00d670bca0e1c6ad857caa9758ea6a556d7c64fcee",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "keeps adjacent same-state blocks separate",
+      "operation": "apply-mark-state",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "a",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "startLine": 1,
+        "endLine": 1,
+        "state": "reviewed",
+        "now": "2026-12-27T10:00:00.000Z",
+        "newIds": [
+          "b"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "a",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "b",
+            "startLine": 1,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "splits an other-state mark and allocates left, right, then new mark ids",
+      "operation": "apply-mark-state",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "q1",
+            "startLine": 1,
+            "endLine": 4,
+            "state": "question",
+            "textHash": "sha256:c2fa7d384065e108cf8746af983dfe308f3cc709631df3f2615d450e1f07fd0d",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ],
+        "startLine": 2,
+        "endLine": 2,
+        "state": "reviewed",
+        "now": "2026-12-27T10:00:00.000Z",
+        "newIds": [
+          "left",
+          "right",
+          "new"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "left",
+            "startLine": 1,
+            "endLine": 1,
+            "state": "question",
+            "textHash": "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          },
+          {
+            "id": "new",
+            "startLine": 2,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:3fc4ccfe745870e2c0d99f71f30ff0656c8dedd41cc1d7d3d376b0dbe685e2f3",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "right",
+            "startLine": 3,
+            "endLine": 4,
+            "state": "question",
+            "textHash": "sha256:c5c7ff1b50a783bbad2d3f818af9fd1ee28a981e76a2d9cc5b6011b15f1ad132",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "crops the tail of a mark extending past the marked range",
+      "operation": "apply-mark-state",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "r",
+            "startLine": 2,
+            "endLine": 5,
+            "state": "reviewed",
+            "textHash": "sha256:fc9e6caf81ca34d11a492399b2cba55b69fa1ddb028ebcb8cad8369ad06d50c6",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ],
+        "startLine": 0,
+        "endLine": 3,
+        "state": "question",
+        "now": "2026-12-27T10:00:00.000Z",
+        "newIds": [
+          "tail",
+          "q"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "q",
+            "startLine": 0,
+            "endLine": 3,
+            "state": "question",
+            "textHash": "sha256:b08a9bad77181d6af8581640099f69e0689f1fcc2ab75207f1fad104e8412936",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "tail",
+            "startLine": 4,
+            "endLine": 5,
+            "state": "reviewed",
+            "textHash": "sha256:b3eaea502b3d5cffbd6c98df9dad737b3f9cbebba119143de8ffa0a6c58b280d",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "clamps out-of-bounds ranges to the document",
+      "operation": "apply-mark-state",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [],
+        "startLine": -5,
+        "endLine": 99,
+        "state": "reviewed",
+        "now": "2026-12-27T10:00:00.000Z",
+        "newIds": [
+          "m1"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 5,
+            "state": "reviewed",
+            "textHash": "sha256:cfcfe343f1cdb5690fe1ad5d2d35b64e02d9618f309b66d0afe95c4f4c20b99d",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "returns valid marks when the clamped range is empty",
+      "operation": "apply-mark-state",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 1,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ],
+        "startLine": 10,
+        "endLine": 20,
+        "state": "reviewed",
+        "now": "2026-12-27T10:00:00.000Z",
+        "newIds": []
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 1,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "drops stale marks before marking another range",
+      "operation": "apply-mark-state",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          },
+          {
+            "id": "stale",
+            "startLine": 4,
+            "endLine": 5,
+            "state": "reviewed",
+            "textHash": "sha256:cba06b5736faf67e54b07b561eae94395e774c517a7d910a54369e1263ccfbd4",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "startLine": 2,
+        "endLine": 3,
+        "state": "question",
+        "now": "2026-12-27T10:00:00.000Z",
+        "newIds": [
+          "q1"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          },
+          {
+            "id": "q1",
+            "startLine": 2,
+            "endLine": 3,
+            "state": "question",
+            "textHash": "sha256:43fc3d02ea6e854a19e994c75467d8163dde2464c83a12a5c56c59f47f75e253",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "drops all marks for an empty line array",
+      "operation": "apply-mark-state",
+      "input": {
+        "lines": [],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "startLine": 0,
+        "endLine": 2,
+        "state": "reviewed",
+        "now": "2026-12-27T10:00:00.000Z",
+        "newIds": []
+      },
+      "expected": {
+        "marks": []
+      }
+    },
+    {
+      "name": "removes a mark whose exact range is cleared",
+      "operation": "clear-marks-in-range",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 1,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "startLine": 1,
+        "endLine": 2,
+        "newIds": []
+      },
+      "expected": {
+        "marks": []
+      }
+    },
+    {
+      "name": "splits a spanning mark into two fresh-id pieces with recomputed hashes",
+      "operation": "clear-marks-in-range",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 1,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:c2fa7d384065e108cf8746af983dfe308f3cc709631df3f2615d450e1f07fd0d",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ],
+        "startLine": 2,
+        "endLine": 2,
+        "newIds": [
+          "left",
+          "right"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "left",
+            "startLine": 1,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          },
+          {
+            "id": "right",
+            "startLine": 3,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:c5c7ff1b50a783bbad2d3f818af9fd1ee28a981e76a2d9cc5b6011b15f1ad132",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "crops the portion inside the cleared range at the end of a mark",
+      "operation": "clear-marks-in-range",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 1,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:c2fa7d384065e108cf8746af983dfe308f3cc709631df3f2615d450e1f07fd0d",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ],
+        "startLine": 0,
+        "endLine": 2,
+        "newIds": [
+          "piece"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "piece",
+            "startLine": 3,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:c5c7ff1b50a783bbad2d3f818af9fd1ee28a981e76a2d9cc5b6011b15f1ad132",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "crops the portion inside the cleared range at the start of a mark",
+      "operation": "clear-marks-in-range",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 1,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:c2fa7d384065e108cf8746af983dfe308f3cc709631df3f2615d450e1f07fd0d",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ],
+        "startLine": 3,
+        "endLine": 5,
+        "newIds": [
+          "piece"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "piece",
+            "startLine": 1,
+            "endLine": 2,
+            "state": "reviewed",
+            "textHash": "sha256:21066d108d5319ecb5a1fc4454f42ef22fc5f1c7df49c31d90294950e0ea8b2c",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "keeps marks outside the cleared range unchanged without consuming ids",
+      "operation": "clear-marks-in-range",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:82d9b71108a930754ffd5c78a7b2c6566c386525ec9402794bea9d248acf5f92",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "q1",
+            "startLine": 4,
+            "endLine": 5,
+            "state": "question",
+            "textHash": "sha256:b3eaea502b3d5cffbd6c98df9dad737b3f9cbebba119143de8ffa0a6c58b280d",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "startLine": 2,
+        "endLine": 3,
+        "newIds": []
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:82d9b71108a930754ffd5c78a7b2c6566c386525ec9402794bea9d248acf5f92",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "q1",
+            "startLine": 4,
+            "endLine": 5,
+            "state": "question",
+            "textHash": "sha256:b3eaea502b3d5cffbd6c98df9dad737b3f9cbebba119143de8ffa0a6c58b280d",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "drops stale marks even when the cleared range intersects nothing",
+      "operation": "clear-marks-in-range",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "stale",
+            "startLine": 4,
+            "endLine": 5,
+            "state": "reviewed",
+            "textHash": "sha256:cba06b5736faf67e54b07b561eae94395e774c517a7d910a54369e1263ccfbd4",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "startLine": 0,
+        "endLine": 0,
+        "newIds": []
+      },
+      "expected": {
+        "marks": []
+      }
+    },
+    {
+      "name": "clamps out-of-bounds cleared ranges to the document",
+      "operation": "clear-marks-in-range",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five"
+        ],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:82d9b71108a930754ffd5c78a7b2c6566c386525ec9402794bea9d248acf5f92",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "q1",
+            "startLine": 3,
+            "endLine": 4,
+            "state": "question",
+            "textHash": "sha256:c5c7ff1b50a783bbad2d3f818af9fd1ee28a981e76a2d9cc5b6011b15f1ad132",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "startLine": -5,
+        "endLine": 2,
+        "newIds": []
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "q1",
+            "startLine": 3,
+            "endLine": 4,
+            "state": "question",
+            "textHash": "sha256:c5c7ff1b50a783bbad2d3f818af9fd1ee28a981e76a2d9cc5b6011b15f1ad132",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "allocates ids for surviving pieces in input mark order",
+      "operation": "clear-marks-in-range",
+      "input": {
+        "lines": [
+          "zero",
+          "one",
+          "two",
+          "three",
+          "four",
+          "five",
+          "six",
+          "seven"
+        ],
+        "marks": [
+          {
+            "id": "y",
+            "startLine": 5,
+            "endLine": 7,
+            "state": "reviewed",
+            "textHash": "sha256:9ad42fbbd47f6a68d9a132363b368ed1f2aa31ab07dc0511163450a9855fe4f8",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          },
+          {
+            "id": "x",
+            "startLine": 1,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:058053d87c818d699cde0f00d670bca0e1c6ad857caa9758ea6a556d7c64fcee",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ],
+        "startLine": 2,
+        "endLine": 6,
+        "newIds": [
+          "first",
+          "second"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "second",
+            "startLine": 1,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:7692c3ad3540bb803c020b3aee66cd8887123234ea0c6e7143c0add73ff431ed",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          },
+          {
+            "id": "first",
+            "startLine": 7,
+            "endLine": 7,
+            "state": "reviewed",
+            "textHash": "sha256:3ba8d02b16fd2a01c1a8ba1a1f036d7ce386ed953696fa57331c2ac48a80b255",
+            "markedAt": "2026-12-26T09:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "returns no marks for an empty line array",
+      "operation": "clear-marks-in-range",
+      "input": {
+        "lines": [],
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 0,
+            "endLine": 0,
+            "state": "reviewed",
+            "textHash": "sha256:f9194e73f9e9459e3450ea10a179cdf77aafa695beecd3b9344a98d111622243",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "startLine": 0,
+        "endLine": 0,
+        "newIds": []
+      },
+      "expected": {
+        "marks": []
+      }
+    }
+  ]
+}

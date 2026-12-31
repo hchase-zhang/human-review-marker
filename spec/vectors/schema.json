@@ -1,0 +1,295 @@
+{
+  "version": 1,
+  "description": "Parsing, sanitization, error, and serialization behavior for marks.json.",
+  "cases": [
+    {
+      "name": "parses an empty valid marks file",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":{}}"
+      },
+      "expected": {
+        "ok": true,
+        "file": {
+          "version": 1,
+          "files": {}
+        }
+      }
+    },
+    {
+      "name": "parses a valid marks file, sorts file keys, and sorts marks within a file",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":{\"src/b.ts\":{\"marks\":[{\"id\":\"id-reviewed\",\"startLine\":1,\"endLine\":2,\"state\":\"reviewed\",\"textHash\":\"sha256:6c516cfc306e53636a409aa84780db9730490c6b3928ccab0f183a8fbc39124e\",\"markedAt\":\"2026-12-24T10:00:00.000Z\"}]},\"src/a.ts\":{\"marks\":[{\"id\":\"id-question\",\"startLine\":4,\"endLine\":4,\"state\":\"question\",\"textHash\":\"sha256:3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea\",\"markedAt\":\"2026-12-24T18:01:00.123+08:00\"},{\"id\":\"id-first\",\"startLine\":0,\"endLine\":0,\"state\":\"reviewed\",\"textHash\":\"sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb\",\"markedAt\":\"2026-12-24T10:02:00Z\"}]}}}"
+      },
+      "expected": {
+        "ok": true,
+        "file": {
+          "version": 1,
+          "files": {
+            "src/a.ts": {
+              "marks": [
+                {
+                  "id": "id-first",
+                  "startLine": 0,
+                  "endLine": 0,
+                  "state": "reviewed",
+                  "textHash": "sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+                  "markedAt": "2026-12-24T10:02:00Z"
+                },
+                {
+                  "id": "id-question",
+                  "startLine": 4,
+                  "endLine": 4,
+                  "state": "question",
+                  "textHash": "sha256:3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+                  "markedAt": "2026-12-24T18:01:00.123+08:00"
+                }
+              ]
+            },
+            "src/b.ts": {
+              "marks": [
+                {
+                  "id": "id-reviewed",
+                  "startLine": 1,
+                  "endLine": 2,
+                  "state": "reviewed",
+                  "textHash": "sha256:6c516cfc306e53636a409aa84780db9730490c6b3928ccab0f183a8fbc39124e",
+                  "markedAt": "2026-12-24T10:00:00.000Z"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "silently drops malformed marks and file entries",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":{\"good.ts\":{\"marks\":[{\"id\":\"ok\",\"startLine\":2,\"endLine\":3,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-12-24T00:00:00.000Z\"},{\"id\":\"bad-state\",\"startLine\":4,\"endLine\":4,\"state\":\"stale\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-12-24T00:00:00.000Z\"},{\"id\":\"bad-range\",\"startLine\":5,\"endLine\":2,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-12-24T00:00:00.000Z\"},{\"id\":\"negative\",\"startLine\":-1,\"endLine\":2,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-12-24T00:00:00.000Z\"},{\"id\":\"\",\"startLine\":0,\"endLine\":0,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-12-24T00:00:00.000Z\"},{\"id\":\"missing-hash\",\"startLine\":0,\"endLine\":0,\"state\":\"reviewed\",\"markedAt\":\"2026-12-24T00:00:00.000Z\"},{\"id\":\"bad-hash\",\"startLine\":0,\"endLine\":0,\"state\":\"reviewed\",\"textHash\":\"sha256:abc\",\"markedAt\":\"2026-12-24T00:00:00.000Z\"},{\"id\":\"bad-date\",\"startLine\":0,\"endLine\":0,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-12-24T00:00:00\"},{\"id\":\"extra-field\",\"startLine\":0,\"endLine\":0,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-12-24T00:00:00.000Z\",\"extra\":true},\"not an object\"]},\"bad-entry.ts\":{\"marks\":\"nope\"},\"extra-entry.ts\":{\"marks\":[],\"extra\":true},\"empty.ts\":{\"marks\":[]}}}"
+      },
+      "expected": {
+        "ok": true,
+        "file": {
+          "version": 1,
+          "files": {
+            "good.ts": {
+              "marks": [
+                {
+                  "id": "ok",
+                  "startLine": 2,
+                  "endLine": 3,
+                  "state": "reviewed",
+                  "textHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "markedAt": "2026-12-24T00:00:00.000Z"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "accepts valid hash and timestamp formats and drops invalid ones",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":{\"a.ts\":{\"marks\":[{\"id\":\"valid\",\"startLine\":0,\"endLine\":0,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-12-24T10:00:00.000Z\"},{\"id\":\"offset\",\"startLine\":1,\"endLine\":1,\"state\":\"question\",\"textHash\":\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"markedAt\":\"2026-12-24T10:00:00+08:00\"},{\"id\":\"lowercase\",\"startLine\":2,\"endLine\":2,\"state\":\"reviewed\",\"textHash\":\"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"markedAt\":\"2026-12-24t10:00:00z\"},{\"id\":\"short-hash\",\"startLine\":3,\"endLine\":3,\"state\":\"reviewed\",\"textHash\":\"sha256:abc\",\"markedAt\":\"2026-12-24T10:00:00.000Z\"},{\"id\":\"uppercase-hash\",\"startLine\":4,\"endLine\":4,\"state\":\"reviewed\",\"textHash\":\"sha256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"markedAt\":\"2026-12-24T10:00:00.000Z\"},{\"id\":\"no-timezone\",\"startLine\":5,\"endLine\":5,\"state\":\"reviewed\",\"textHash\":\"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\",\"markedAt\":\"2026-12-24T10:00:00\"},{\"id\":\"bad-date\",\"startLine\":6,\"endLine\":6,\"state\":\"reviewed\",\"textHash\":\"sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee\",\"markedAt\":\"2026-02-30T10:00:00Z\"},{\"id\":\"bad-offset\",\"startLine\":7,\"endLine\":7,\"state\":\"reviewed\",\"textHash\":\"sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"markedAt\":\"2026-12-24T10:00:00+24:00\"}]}}}"
+      },
+      "expected": {
+        "ok": true,
+        "file": {
+          "version": 1,
+          "files": {
+            "a.ts": {
+              "marks": [
+                {
+                  "id": "valid",
+                  "startLine": 0,
+                  "endLine": 0,
+                  "state": "reviewed",
+                  "textHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "markedAt": "2026-12-24T10:00:00.000Z"
+                },
+                {
+                  "id": "offset",
+                  "startLine": 1,
+                  "endLine": 1,
+                  "state": "question",
+                  "textHash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "markedAt": "2026-12-24T10:00:00+08:00"
+                },
+                {
+                  "id": "lowercase",
+                  "startLine": 2,
+                  "endLine": 2,
+                  "state": "reviewed",
+                  "textHash": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                  "markedAt": "2026-12-24t10:00:00z"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "drops overlapping marks after sorting and keeps the earlier one",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":{\"a.ts\":{\"marks\":[{\"id\":\"later\",\"startLine\":5,\"endLine\":6,\"state\":\"reviewed\",\"textHash\":\"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"markedAt\":\"2026-12-24T00:00:00.000Z\"},{\"id\":\"overlap\",\"startLine\":6,\"endLine\":8,\"state\":\"question\",\"textHash\":\"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc\",\"markedAt\":\"2026-12-24T00:00:00.000Z\"},{\"id\":\"earlier\",\"startLine\":1,\"endLine\":2,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-12-24T00:00:00.000Z\"}]}}}"
+      },
+      "expected": {
+        "ok": true,
+        "file": {
+          "version": 1,
+          "files": {
+            "a.ts": {
+              "marks": [
+                {
+                  "id": "earlier",
+                  "startLine": 1,
+                  "endLine": 2,
+                  "state": "reviewed",
+                  "textHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "markedAt": "2026-12-24T00:00:00.000Z"
+                },
+                {
+                  "id": "later",
+                  "startLine": 5,
+                  "endLine": 6,
+                  "state": "reviewed",
+                  "textHash": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                  "markedAt": "2026-12-24T00:00:00.000Z"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "throws on invalid JSON",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{ not json"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "throws on an unsupported version",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":2,\"files\":{}}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "throws when version is missing",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"files\":{}}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "throws on a non-object root",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "[]"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "throws when files is not an object",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":[]}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "throws on unsupported root properties",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":{},\"extra\":true}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "serializes sorted file keys and marks with two-space indentation and a trailing newline",
+      "operation": "serialize-marks-file",
+      "input": {
+        "file": {
+          "version": 1,
+          "files": {
+            "src/b.ts": {
+              "marks": [
+                {
+                  "id": "id-two",
+                  "startLine": 3,
+                  "endLine": 4,
+                  "state": "question",
+                  "textHash": "sha256:e370fce9e91ab0ef020d541e6f6de8afde498be3222da75093d2e051a59990d4",
+                  "markedAt": "2026-12-24T10:01:00.000Z"
+                },
+                {
+                  "id": "id-one",
+                  "startLine": 0,
+                  "endLine": 1,
+                  "state": "reviewed",
+                  "textHash": "sha256:7e18f737311b2dc3b2f269dd78396b0351f14fb66efa879f768cb23181883c78",
+                  "markedAt": "2026-12-24T10:00:00.000Z"
+                }
+              ]
+            },
+            "src/a.ts": {
+              "marks": [
+                {
+                  "id": "id-a",
+                  "startLine": 4,
+                  "endLine": 4,
+                  "state": "question",
+                  "textHash": "sha256:3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea",
+                  "markedAt": "2026-12-24T10:02:00.000Z"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expected": {
+        "content": "{\n  \"version\": 1,\n  \"files\": {\n    \"src/a.ts\": {\n      \"marks\": [\n        {\n          \"id\": \"id-a\",\n          \"startLine\": 4,\n          \"endLine\": 4,\n          \"state\": \"question\",\n          \"textHash\": \"sha256:3f79bb7b435b05321651daefd374cdc681dc06faa65e374e38337b88ca046dea\",\n          \"markedAt\": \"2026-12-24T10:02:00.000Z\"\n        }\n      ]\n    },\n    \"src/b.ts\": {\n      \"marks\": [\n        {\n          \"id\": \"id-one\",\n          \"startLine\": 0,\n          \"endLine\": 1,\n          \"state\": \"reviewed\",\n          \"textHash\": \"sha256:7e18f737311b2dc3b2f269dd78396b0351f14fb66efa879f768cb23181883c78\",\n          \"markedAt\": \"2026-12-24T10:00:00.000Z\"\n        },\n        {\n          \"id\": \"id-two\",\n          \"startLine\": 3,\n          \"endLine\": 4,\n          \"state\": \"question\",\n          \"textHash\": \"sha256:e370fce9e91ab0ef020d541e6f6de8afde498be3222da75093d2e051a59990d4\",\n          \"markedAt\": \"2026-12-24T10:01:00.000Z\"\n        }\n      ]\n    }\n  }\n}\n"
+      }
+    },
+    {
+      "name": "omits empty file entries",
+      "operation": "serialize-marks-file",
+      "input": {
+        "file": {
+          "version": 1,
+          "files": {
+            "empty.ts": {
+              "marks": []
+            }
+          }
+        }
+      },
+      "expected": {
+        "content": "{\n  \"version\": 1,\n  \"files\": {}\n}\n"
+      }
+    }
+  ]
+}

@@ -1,0 +1,751 @@
+{
+  "version": 1,
+  "description": "Transform marks across text edits, including boundary rules and hash validation.",
+  "cases": [
+    {
+      "name": "keeps marks unchanged when there are no changes",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [],
+        "linesAfter": [
+          "line0",
+          "line1",
+          "line2",
+          "line3",
+          "line4",
+          "line5",
+          "line6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "shifts a mark down when whole lines are inserted above",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 0,
+            "startCharacter": 0,
+            "endLine": 0,
+            "endCharacter": 0,
+            "text": "newA\nnewB\n"
+          }
+        ],
+        "linesAfter": [
+          "newA",
+          "newB",
+          "line0",
+          "line1",
+          "line2",
+          "line3",
+          "line4",
+          "line5",
+          "line6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 4,
+            "endLine": 6,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "shifts a mark down when a line is inserted at the end of the preceding line",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 1,
+            "startCharacter": 5,
+            "endLine": 1,
+            "endCharacter": 5,
+            "text": "\ninserted"
+          }
+        ],
+        "linesAfter": [
+          "line0",
+          "line1",
+          "inserted",
+          "line2",
+          "line3",
+          "line4",
+          "line5",
+          "line6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 3,
+            "endLine": 5,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "shifts a mark up when a whole line above is deleted",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 0,
+            "startCharacter": 0,
+            "endLine": 1,
+            "endCharacter": 0,
+            "text": ""
+          }
+        ],
+        "linesAfter": [
+          "line1",
+          "line2",
+          "line3",
+          "line4",
+          "line5",
+          "line6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 1,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "removes a mark when a marked line is edited",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 3,
+            "startCharacter": 0,
+            "endLine": 3,
+            "endCharacter": 5,
+            "text": "LINE3"
+          }
+        ],
+        "linesAfter": [
+          "line0",
+          "line1",
+          "line2",
+          "LINE3",
+          "line4",
+          "line5",
+          "line6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": []
+      }
+    },
+    {
+      "name": "invalidates only the edited block when adjacent same-state blocks are separate",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "r1",
+            "startLine": 0,
+            "endLine": 1,
+            "state": "reviewed",
+            "textHash": "sha256:3c7c70790a26e17a1e4646d8ebfab3df3320ab6076251cbd35f25ba0cc66c2a0",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "r2",
+            "startLine": 2,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:e06f1dae3a5c66b9a8e9a1e1f75cb2d8d8c4ede31aa0f259fc5b0ab9c7a53fc0",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 1,
+            "startCharacter": 0,
+            "endLine": 1,
+            "endCharacter": 5,
+            "text": "EDITED"
+          }
+        ],
+        "linesAfter": [
+          "line0",
+          "EDITED",
+          "line2",
+          "line3",
+          "line4",
+          "line5",
+          "line6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "r2",
+            "startLine": 2,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:e06f1dae3a5c66b9a8e9a1e1f75cb2d8d8c4ede31aa0f259fc5b0ab9c7a53fc0",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "keeps a single-line mark when Enter is pressed at the end of the line",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 3,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:0051852ebd14ea2728e50568ca4c5116e6b0a2f0466f620383384adf1ae16c80",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 3,
+            "startCharacter": 5,
+            "endLine": 3,
+            "endCharacter": 5,
+            "text": "\n"
+          }
+        ],
+        "linesAfter": [
+          "line0",
+          "line1",
+          "line2",
+          "line3",
+          "",
+          "line4",
+          "line5",
+          "line6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 3,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:0051852ebd14ea2728e50568ca4c5116e6b0a2f0466f620383384adf1ae16c80",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "removes a single-line mark when Enter splits its line",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 3,
+            "endLine": 3,
+            "state": "reviewed",
+            "textHash": "sha256:0051852ebd14ea2728e50568ca4c5116e6b0a2f0466f620383384adf1ae16c80",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 3,
+            "startCharacter": 2,
+            "endLine": 3,
+            "endCharacter": 2,
+            "text": "\n"
+          }
+        ],
+        "linesAfter": [
+          "line0",
+          "line1",
+          "line2",
+          "li",
+          "ne3",
+          "line4",
+          "line5",
+          "line6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": []
+      }
+    },
+    {
+      "name": "shifts a mark when Enter is pressed at the start of its first line",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 2,
+            "startCharacter": 0,
+            "endLine": 2,
+            "endCharacter": 0,
+            "text": "\n"
+          }
+        ],
+        "linesAfter": [
+          "line0",
+          "line1",
+          "",
+          "line2",
+          "line3",
+          "line4",
+          "line5",
+          "line6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 3,
+            "endLine": 5,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "removes a mark when replacing from inside its last line truncates it",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 4,
+            "startCharacter": 2,
+            "endLine": 5,
+            "endCharacter": 5,
+            "text": "\nnew"
+          }
+        ],
+        "linesAfter": [
+          "line0",
+          "line1",
+          "line2",
+          "line3",
+          "li",
+          "new",
+          "line6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": []
+      }
+    },
+    {
+      "name": "removes a mark when deletion merges unmarked line content into its first line",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 1,
+            "startCharacter": 2,
+            "endLine": 2,
+            "endCharacter": 0,
+            "text": ""
+          }
+        ],
+        "linesAfter": [
+          "line0",
+          "liline2",
+          "line3",
+          "line4",
+          "line5",
+          "line6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": []
+      }
+    },
+    {
+      "name": "handles multiple changes in one batch",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "r1",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "q1",
+            "startLine": 6,
+            "endLine": 6,
+            "state": "question",
+            "textHash": "sha256:3519e48dd75520e12eb0ec72fa6c7e567a5e5898a9d6d83b509acc7c979dafca",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 0,
+            "startCharacter": 0,
+            "endLine": 0,
+            "endCharacter": 0,
+            "text": "new\n"
+          },
+          {
+            "startLine": 6,
+            "startCharacter": 0,
+            "endLine": 6,
+            "endCharacter": 5,
+            "text": "LINE6"
+          }
+        ],
+        "linesAfter": [
+          "new",
+          "line0",
+          "line1",
+          "line2",
+          "line3",
+          "line4",
+          "line5",
+          "LINE6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "r1",
+            "startLine": 3,
+            "endLine": 5,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "sorts multiple changes when they arrive out of document order",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "r1",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          },
+          {
+            "id": "q1",
+            "startLine": 6,
+            "endLine": 6,
+            "state": "question",
+            "textHash": "sha256:3519e48dd75520e12eb0ec72fa6c7e567a5e5898a9d6d83b509acc7c979dafca",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 6,
+            "startCharacter": 0,
+            "endLine": 6,
+            "endCharacter": 5,
+            "text": "LINE6"
+          },
+          {
+            "startLine": 0,
+            "startCharacter": 0,
+            "endLine": 0,
+            "endCharacter": 0,
+            "text": "new\n"
+          }
+        ],
+        "linesAfter": [
+          "new",
+          "line0",
+          "line1",
+          "line2",
+          "line3",
+          "line4",
+          "line5",
+          "LINE6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "r1",
+            "startLine": 3,
+            "endLine": 5,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "handles two insertions above a mark in one batch",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 0,
+            "startCharacter": 0,
+            "endLine": 0,
+            "endCharacter": 0,
+            "text": "a\n"
+          },
+          {
+            "startLine": 1,
+            "startCharacter": 0,
+            "endLine": 1,
+            "endCharacter": 0,
+            "text": "b\n"
+          }
+        ],
+        "linesAfter": [
+          "a",
+          "line0",
+          "b",
+          "line1",
+          "line2",
+          "line3",
+          "line4",
+          "line5",
+          "line6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 4,
+            "endLine": 6,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "keeps a mark when an unmarked line below is edited",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 6,
+            "startCharacter": 0,
+            "endLine": 6,
+            "endCharacter": 5,
+            "text": "LINE6"
+          }
+        ],
+        "linesAfter": [
+          "line0",
+          "line1",
+          "line2",
+          "line3",
+          "line4",
+          "line5",
+          "LINE6",
+          "line7"
+        ]
+      },
+      "expected": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 2,
+            "endLine": 4,
+            "state": "reviewed",
+            "textHash": "sha256:713101a1a9ed5597f0c15b10891748654696e54df10ebf7ad6e17bd69d574445",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ]
+      }
+    },
+    {
+      "name": "drops marks whose recorded range ends up outside the document",
+      "operation": "apply-text-changes-to-marks",
+      "input": {
+        "marks": [
+          {
+            "id": "m1",
+            "startLine": 6,
+            "endLine": 7,
+            "state": "reviewed",
+            "textHash": "sha256:cc08561618d6d907d4e7b467d9cfa4183b9fb1cbeb391d518d98925715192dd0",
+            "markedAt": "2026-12-27T10:00:00.000Z"
+          }
+        ],
+        "changes": [
+          {
+            "startLine": 1,
+            "startCharacter": 0,
+            "endLine": 7,
+            "endCharacter": 5,
+            "text": ""
+          }
+        ],
+        "linesAfter": [
+          "line0"
+        ]
+      },
+      "expected": {
+        "marks": []
+      }
+    }
+  ]
+}
