@@ -15,8 +15,9 @@ Install Human Review Marker in supported IDEs and open the same workspace to get
 | IDE family | IDEs | Status |
 |---|---|---|
 | VS Code | VS Code, CodeBuddy, Cursor, Trae, VSCodium, Windsurf, etc. | Supported |
-| JetBrains | IntelliJ IDEA, PyCharm, GoLand, WebStorm, etc. | Planned |
+| IntelliJ Platform | IntelliJ IDEA, PyCharm, GoLand, WebStorm, etc. | Planned |
 | OpenIDEA | OpenIDEA | Planned |
+| Winc | Winc | Planned |
 
 ## Documentation
 

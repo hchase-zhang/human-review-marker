@@ -20,10 +20,10 @@ version):
 
 ## Development
 
-Requires Node.js 22.12+ or 24+. Run all commands in `extensions/vscode/`:
+Requires Node.js 22.12+ or 24+. Run all commands in `integrations/vscode/`:
 
 ```powershell
-cd extensions/vscode
+cd integrations/vscode
 npm install
 npm run compile           # typecheck + esbuild
 npm test                  # Vitest unit tests
@@ -35,11 +35,11 @@ npm run package           # production build + VSIX package
 - `npm run test:integration` launches your local VS Code with a temporary
   profile and workspace, verifies commands, persistence and sync behavior, then
   exits. Set `VSCODE_EXE` if VS Code is not in a standard install location.
-- Debug in VS Code: open `extensions/vscode` as the workspace folder and press
+- Debug in VS Code: open `integrations/vscode` as the workspace folder and press
   **F5** (launches an Extension Development Host with `--profile-temp`).
 - Packaging runs `npm run build` (typecheck + minified bundle) via
   `vscode:prepublish` and writes `human-review-marker-<version>.vsix` to
-  `extensions/vscode/`.
+  `integrations/vscode/`.
 
 ## How changes are handled
 
@@ -81,7 +81,7 @@ without depending on VS Code's `.vscode/` directory.
 - File keys are workspace-folder-relative POSIX paths (`/` separated).
 - All writes update `marks.json` safely and atomically; pending writes are
   flushed during deactivation.
-- The extension does no Git integration and never syncs or uploads the file.
+- The plugin does no Git integration and never syncs or uploads the file.
   This repository's `.gitignore` ignores `.human-review-marker/`; add
   `.human-review-marker/marks.json` to your own `.gitignore` if needed.
 - Format version 1 is documented by the JSON Schema at
@@ -142,6 +142,6 @@ Not included yet:
 
 ## Privacy
 
-The extension contains no telemetry, analytics, or network code. It only reads
+The plugin contains no telemetry, analytics, or network code. It only reads
 and writes `.human-review-marker/marks.json` inside the workspace folders you
 open, plus its own bundled icons.

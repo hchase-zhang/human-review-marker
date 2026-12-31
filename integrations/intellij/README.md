@@ -1,7 +1,10 @@
-# JetBrains plugin (placeholder scaffold)
+# IntelliJ Platform plugin (placeholder scaffold)
 
-Minimal IntelliJ Platform plugin used to hold the plugin ID
-`io.github.hchasezhang.humanreviewmarker` on JetBrains Marketplace. It only adds a
+Minimal IntelliJ Platform plugin that holds the plugin ID
+`io.github.hchasezhang.humanreviewmarker` on JetBrains Marketplace. JetBrains Marketplace is
+shared by every IDE built on the IntelliJ Platform, and this plugin depends only on
+`com.intellij.modules.platform`, so the same package covers IntelliJ IDEA, PyCharm,
+GoLand, WebStorm, and other IntelliJ Platform-based IDEs. It currently only adds a
 `Tools > Human Review Marker Preview` action that shows an early-preview notice.
 
 ## Requirements
@@ -12,7 +15,7 @@ Minimal IntelliJ Platform plugin used to hold the plugin ID
 ## Build
 
 ```sh
-cd plugins/jetbrains
+cd integrations/intellij
 ./gradlew buildPlugin      # Windows: gradlew.bat buildPlugin
 ```
 

@@ -8,8 +8,8 @@ node_modules/
 dist/
 out/
 **/.gradle/
-plugins/jetbrains/build/
-plugins/jetbrains/.intellijPlatform/
+integrations/intellij/build/
+integrations/intellij/.intellijPlatform/
 *.vsix
 *.tsbuildinfo
 .eslintcache
@@ -35,7 +35,7 @@ pnpm-debug.log*
 !**/.vscode/tasks.json
 !**/.vscode/extensions.json
 
-# JetBrains IDEs (IntelliJ IDEA, WebStorm, Fleet, ...)
+# IntelliJ Platform IDEs (IntelliJ IDEA, PyCharm, WebStorm, ...)
 .idea/
 *.iml
 .fleet/
@@ -65,9 +65,10 @@ Desktop.ini
 # Test artifacts
 .vscode-test/
 
-# Local docs (feature development notes and scratch)
+# Local docs
 /docs/develop/
 /docs/temp/
+/docs/roadmap
 
 # AI Coding Guide
 AGENTS.md
