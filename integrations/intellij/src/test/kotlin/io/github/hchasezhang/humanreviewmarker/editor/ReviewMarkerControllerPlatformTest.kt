@@ -492,6 +492,63 @@ class ReviewMarkerControllerPlatformTest : BasePlatformTestCase() {
         }
     }
 
+    fun testCommandsMarkAndClearMarksOnEveryLine() {
+        val sourceText = "line0\nline1\nline2\nline3\n"
+        writeSourceFile("src/commands.ts", sourceText)
+        val file = refreshLocalPath(rootDirectory.resolve("src/commands.ts"))
+        val controller = ReviewMarkerController.getInstance(project)
+        awaitInitialWorkspaceSweep(controller)
+        myFixture.openFileInEditor(file)
+        val editor = myFixture.editor
+        waitForDocumentState(controller, file, DocumentState.CLEAN)
+
+        selectLines(editor, 1, 2)
+        controller.markSelection(editor, MarkState.REVIEWED)
+        waitFor {
+            readMarksFile().files["src/commands.ts"]?.marks?.singleOrNull()?.let {
+                it.startLine == 1 && it.endLine == 2 && it.state == MarkState.REVIEWED
+            } == true
+        }
+        waitFor { renderedGutterLines(editor) == listOf(1, 2) }
+
+        selectLines(editor, 2, 2)
+        controller.clearSelection(editor)
+        waitFor {
+            readMarksFile().files["src/commands.ts"]?.marks?.singleOrNull()?.let {
+                it.startLine == 1 && it.endLine == 1
+            } == true
+        }
+        waitFor { renderedGutterLines(editor) == listOf(1) }
+
+        controller.clearFileMarks(editor)
+        waitFor { readMarksFile().files["src/commands.ts"] == null }
+        waitFor { renderedGutterLines(editor).isEmpty() }
+    }
+
+    fun testClearAllMarksInFileInDirtyStateClearsDraftOnly() {
+        val originalText = "alpha\nbeta\n"
+        val mark = createMark("mark-1", 0, 0, splitSourceTextLines(originalText))
+        writeSourceFile("src/dirty-clear.ts", originalText)
+        writeMarksFile(mapOf("src/dirty-clear.ts" to FileMarks(listOf(mark))))
+        val file = refreshLocalPath(rootDirectory.resolve("src/dirty-clear.ts"))
+        val controller = ReviewMarkerController.getInstance(project)
+        awaitInitialWorkspaceSweep(controller)
+        myFixture.openFileInEditor(file)
+        val editor = myFixture.editor
+        val document = editor.document
+        waitForDocumentState(controller, file, DocumentState.CLEAN)
+        waitFor { renderedGutterLines(editor) == listOf(0) }
+
+        runDocumentEdit { document.insertString(0, "intro\n") }
+        waitFor {
+            controller.hasDraftForTest(file) && controller.documentStateForTest(file) == DocumentState.DIRTY
+        }
+        controller.clearFileMarks(editor)
+        waitFor { controller.draftMarksForTest(file)?.isEmpty() == true }
+        assertEquals(1, readMarksFile().files["src/dirty-clear.ts"]?.marks?.size)
+        waitFor { renderedGutterLines(editor).isEmpty() }
+    }
+
     private fun waitForDocumentState(
         controller: ReviewMarkerController,
         file: VirtualFile,
@@ -511,6 +568,16 @@ class ReviewMarkerControllerPlatformTest : BasePlatformTestCase() {
         return editor.markupModel.allHighlighters.count { highlighter ->
             highlighter.layer == HighlighterLayer.ADDITIONAL_SYNTAX && highlighter.gutterIconRenderer != null
         }
+    }
+
+    private fun renderedGutterLines(editor: Editor): List<Int> {
+        val document = editor.document
+        return editor.markupModel.allHighlighters
+            .filter { highlighter ->
+                highlighter.layer == HighlighterLayer.ADDITIONAL_SYNTAX && highlighter.gutterIconRenderer != null
+            }
+            .map { highlighter -> document.getLineNumber(highlighter.startOffset) }
+            .sorted()
     }
 
     private fun marksFilePath(): Path {

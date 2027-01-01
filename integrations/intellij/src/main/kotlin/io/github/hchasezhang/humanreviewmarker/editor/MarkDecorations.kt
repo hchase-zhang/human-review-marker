@@ -6,7 +6,6 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.markup.GutterIconRenderer
 import com.intellij.openapi.editor.markup.HighlighterLayer
-import com.intellij.openapi.editor.markup.HighlighterTargetArea
 import com.intellij.openapi.editor.markup.RangeHighlighter
 import com.intellij.openapi.editor.markup.TextAttributes
 import com.intellij.openapi.util.IconLoader
@@ -25,25 +24,25 @@ object MarkDecorations {
     private val REVIEWED_ICON: Icon = IconLoader.getIcon("/icons/check.svg", MarkDecorations::class.java)
     private val QUESTION_ICON: Icon = IconLoader.getIcon("/icons/question.svg", MarkDecorations::class.java)
 
-    fun createHighlighter(editor: Editor, mark: Mark, onClearBlock: () -> Unit): RangeHighlighter? {
+    fun createHighlighters(editor: Editor, mark: Mark, onClearBlock: () -> Unit): List<RangeHighlighter> {
         val document = editor.document
         if (document.lineCount == 0) {
-            return null
+            return emptyList()
         }
         val startLine = mark.startLine.coerceIn(0, document.lineCount - 1)
         val endLine = mark.endLine.coerceIn(startLine, document.lineCount - 1)
-        val startOffset = document.getLineStartOffset(startLine)
-        val endOffset = document.getLineEndOffset(endLine).coerceAtLeast(startOffset)
         val attributes = if (mark.state == MarkState.REVIEWED) REVIEWED_ATTRIBUTES else QUESTION_ATTRIBUTES
-        val highlighter = editor.markupModel.addRangeHighlighter(
-            startOffset,
-            endOffset,
-            HighlighterLayer.ADDITIONAL_SYNTAX,
-            attributes,
-            HighlighterTargetArea.LINES_IN_RANGE,
-        )
-        highlighter.gutterIconRenderer = MarkGutterIconRenderer(mark, onClearBlock)
-        return highlighter
+        val highlighters = mutableListOf<RangeHighlighter>()
+        for (line in startLine..endLine) {
+            val highlighter = editor.markupModel.addLineHighlighter(
+                line,
+                HighlighterLayer.ADDITIONAL_SYNTAX,
+                attributes,
+            )
+            highlighter.gutterIconRenderer = MarkGutterIconRenderer(mark, onClearBlock)
+            highlighters.add(highlighter)
+        }
+        return highlighters
     }
 
     private class MarkGutterIconRenderer(

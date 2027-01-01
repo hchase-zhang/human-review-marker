@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.IOException
 import java.nio.charset.StandardCharsets
+import java.nio.file.AccessDeniedException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
@@ -169,6 +170,31 @@ class MarksPersistenceTest {
         assertTrue(leftoverTempFiles.isEmpty())
         assertTrue(logMessages.any { it.contains("Failed to write") })
         assertTrue(persistence.getData().files.isEmpty())
+    }
+
+    @Test
+    fun `retries rename after a transient access denied error`() {
+        val localAdapter = LocalMarksStorageAdapter()
+        var renameAttempts = 0
+        val retryingAdapter = object : MarksStorageAdapter by localAdapter {
+            override fun rename(sourcePath: Path, targetPath: Path) {
+                renameAttempts += 1
+                if (renameAttempts == 1) {
+                    throw AccessDeniedException(targetPath.toString())
+                }
+                localAdapter.rename(sourcePath, targetPath)
+            }
+        }
+        val persistence = createPersistence(adapter = retryingAdapter)
+
+        val status = persistence.runTransaction { current ->
+            current.copy(files = current.files + ("src/a.ts" to FileMarks(listOf(createMark("m1")))))
+        }
+
+        assertEquals(MarksTransactionStatus.WRITTEN, status)
+        assertEquals(2, renameAttempts)
+        assertEquals(listOf("m1"), persistence.getMarksForFile("src/a.ts").map { it.id })
+        assertTrue(logMessages.none { it.contains("Failed to write") })
     }
 
     @Test

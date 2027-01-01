@@ -638,12 +638,10 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         clearEditorHighlighters(editor)
         val created = mutableListOf<RangeHighlighter>()
         for (mark in validMarks) {
-            val highlighter = MarkDecorations.createHighlighter(editor, mark) {
+            val highlighters = MarkDecorations.createHighlighters(editor, mark) {
                 clearMarkBlock(editor, mark)
             }
-            if (highlighter != null) {
-                created.add(highlighter)
-            }
+            created.addAll(highlighters)
         }
         editorStates[editor] = EditorRenderState(validMarks, created)
     }
@@ -1305,6 +1303,7 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         val context = captureEditorContext(editor, requireSelection = command.requiresSelection) ?: return
         val commandRange = when (command) {
             is MarkCommand.ClearBlock -> command.range
+            MarkCommand.ClearAll -> null
             else -> context.range ?: return
         }
         val key = fileKeyOf(context.resolved)
@@ -1322,39 +1321,50 @@ class ReviewMarkerController(private val project: Project) : Disposable {
     private fun runCleanCommand(
         key: String,
         command: MarkCommand,
-        commandRange: LineRange,
+        commandRange: LineRange?,
         context: EditorCommandContext,
     ) {
         if (!committingKeys.contains(key)) {
             session.discardDraft(key)
         }
         val pendingCommit = session.pendingCommitFor(key)
+        val transform: (List<Mark>, List<String>) -> List<Mark> = { currentMarks, lines ->
+            when (command) {
+                is MarkCommand.MarkSelection -> {
+                    val range = commandRange
+                    if (range == null) {
+                        currentMarks
+                    } else {
+                        applyMarkState(
+                            currentMarks,
+                            lines,
+                            range.startLine,
+                            range.endLine,
+                            command.state,
+                            MarkOperationContext(currentTimestamp(), { UUID.randomUUID().toString() }),
+                        )
+                    }
+                }
+                MarkCommand.ClearSelection, is MarkCommand.ClearBlock -> {
+                    val range = commandRange
+                    if (range == null) {
+                        currentMarks
+                    } else {
+                        clearMarksInRange(currentMarks, lines, range.startLine, range.endLine) {
+                            UUID.randomUUID().toString()
+                        }
+                    }
+                }
+                MarkCommand.ClearAll -> emptyList()
+            }
+        }
         runCleanStoreCommand(
             key = key,
             context = context,
             pendingCommit = pendingCommit,
             mergePendingDraft = command !is MarkCommand.ClearAll,
-        ) { currentMarks, lines ->
-            when (command) {
-                is MarkCommand.MarkSelection -> applyMarkState(
-                    currentMarks,
-                    lines,
-                    commandRange.startLine,
-                    commandRange.endLine,
-                    command.state,
-                    MarkOperationContext(currentTimestamp(), { UUID.randomUUID().toString() }),
-                )
-                MarkCommand.ClearSelection, is MarkCommand.ClearBlock -> clearMarksInRange(
-                    currentMarks,
-                    lines,
-                    commandRange.startLine,
-                    commandRange.endLine,
-                ) {
-                    UUID.randomUUID().toString()
-                }
-                MarkCommand.ClearAll -> emptyList()
-            }
-        }
+            transform = transform,
+        )
     }
 
     private fun isDirtyCommandPath(key: String, document: Document): Boolean {
@@ -1472,6 +1482,7 @@ class ReviewMarkerController(private val project: Project) : Disposable {
                 }
                 val effectiveRange = when (command) {
                     is MarkCommand.ClearBlock -> command.range
+                    MarkCommand.ClearAll -> null
                     else -> freshContext.range ?: return@invokeLater
                 }
                 if (documentState == DocumentState.CLEAN) {

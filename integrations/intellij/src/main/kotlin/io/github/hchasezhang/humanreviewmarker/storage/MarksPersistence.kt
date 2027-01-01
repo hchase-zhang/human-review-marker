@@ -6,6 +6,7 @@ import io.github.hchasezhang.humanreviewmarker.core.MarksFile
 import io.github.hchasezhang.humanreviewmarker.core.createEmptyMarksFile
 import io.github.hchasezhang.humanreviewmarker.core.parseMarksFile
 import io.github.hchasezhang.humanreviewmarker.core.serializeMarksFile
+import java.nio.file.AccessDeniedException
 import java.nio.file.Path
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.locks.ReentrantLock
@@ -176,7 +177,7 @@ class MarksPersistence(
         temporaryFileCounter += 1
         try {
             adapter.writeText(temporaryPath, content)
-            adapter.rename(temporaryPath, filePath)
+            renameWithRetry(temporaryPath)
         } catch (error: Exception) {
             try {
                 adapter.deleteFileIfExists(temporaryPath)
@@ -189,6 +190,28 @@ class MarksPersistence(
             adapter.onFileReplaced(filePath)
         } catch (error: Exception) {
             logMessage("[store] Failed to refresh $filePath: ${describeError(error)}")
+        }
+    }
+
+    private fun renameWithRetry(temporaryPath: Path) {
+        var failedAttempts = 0
+        while (true) {
+            try {
+                adapter.rename(temporaryPath, filePath)
+                return
+            } catch (error: AccessDeniedException) {
+                if (failedAttempts >= RENAME_RETRY_DELAYS_MILLISECONDS.size) {
+                    throw error
+                }
+                val delayMilliseconds = RENAME_RETRY_DELAYS_MILLISECONDS[failedAttempts]
+                failedAttempts += 1
+                try {
+                    Thread.sleep(delayMilliseconds)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw error
+                }
+            }
         }
     }
 
@@ -221,5 +244,6 @@ class MarksPersistence(
 
     companion object {
         const val DEFAULT_RETRY_DELAY_MILLISECONDS = 2000L
+        private val RENAME_RETRY_DELAYS_MILLISECONDS = longArrayOf(25L, 50L, 100L, 200L)
     }
 }
