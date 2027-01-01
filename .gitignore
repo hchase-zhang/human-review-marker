@@ -4,6 +4,11 @@
 # Dependencies / package managers
 node_modules/
 
+# Generated copies of shared icons (assets/icons)
+integrations/vscode/icon.png
+integrations/vscode/media/check.svg
+integrations/vscode/media/question.svg
+
 # Build output and caches
 dist/
 out/

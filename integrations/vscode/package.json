@@ -135,13 +135,14 @@
     }
   },
   "scripts": {
-    "build": "tsc --noEmit && node esbuild.js --production",
-    "compile": "tsc --noEmit && node esbuild.js",
+    "sync:icons": "node scripts/sync-icons.js",
+    "build": "npm run sync:icons && tsc --noEmit && node esbuild.js --production",
+    "compile": "npm run sync:icons && tsc --noEmit && node esbuild.js",
     "typecheck": "tsc --noEmit",
-    "watch": "node esbuild.js --watch",
+    "watch": "npm run sync:icons && node esbuild.js --watch",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:integration": "node test/integration/run.mjs",
+    "test:integration": "npm run sync:icons && node test/integration/run.mjs",
     "package": "vsce package",
     "vscode:prepublish": "npm run build"
   },

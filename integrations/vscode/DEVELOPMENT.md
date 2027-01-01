@@ -35,6 +35,11 @@ npm run package           # production build + VSIX package
 - `npm run test:integration` launches your local VS Code with a temporary
   profile and workspace, verifies commands, persistence and sync behavior, then
   exits. Set `VSCODE_EXE` if VS Code is not in a standard install location.
+- The plugin icon and gutter icons are shared with other IDE integrations under
+  `assets/icons/` at the repository root. The build scripts copy them into this
+  folder (`icon.png`, `media/check.svg`, `media/question.svg`) via
+  `scripts/sync-icons.js`; edit the files under `assets/icons/` rather than the
+  generated copies.
 - Debug in VS Code: open `integrations/vscode` as the workspace folder and press
   **F5** (launches an Extension Development Host with `--profile-temp`).
 - Packaging runs `npm run build` (typecheck + minified bundle) via

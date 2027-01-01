@@ -34,6 +34,7 @@ Project layout:
 - `src/main/kotlin/.../editor/`: IntelliJ integration: project-level controller, decorations, actions, draft session, text-change coordinate conversion, and editor/VFS event wiring.
 - `src/main/kotlin/.../Paths.kt`: path normalization and content-root-relative POSIX path mapping.
 - `src/main/resources/META-INF/plugin.xml`: plugin descriptor, actions, shortcuts, project service, and startup activity.
+- `assets/icons/` (repository root): shared plugin logo and gutter icons. The Gradle `processResources` task copies `plugin-icon.svg` to `META-INF/pluginIcon.svg` and `check.svg`/`question.svg` to `icons/`. Keep `plugin-icon.svg` and the VS Code `plugin-icon.png` visually consistent when updating the brand mark.
 
 Runtime note: the plugin is compiled with Kotlin 2.5, while IntelliJ Platform 2024.2 bundles Kotlin stdlib 1.9. `gradle.properties` sets `kotlin.stdlib.default.dependency=true` and `org.jetbrains.intellij.platform.useDefaultSandboxExclusions=false` so `kotlin-stdlib-2.5.0.jar` is bundled and used on every supported IDE version. Keep both settings when changing Kotlin versions.
 

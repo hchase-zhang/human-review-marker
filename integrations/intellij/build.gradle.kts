@@ -37,6 +37,17 @@ kotlin {
     }
 }
 
+tasks.processResources {
+    from(file("../../assets/icons/plugin-icon.svg")) {
+        into("META-INF")
+        rename { "pluginIcon.svg" }
+    }
+    from(file("../../assets/icons")) {
+        include("check.svg", "question.svg")
+        into("icons")
+    }
+}
+
 tasks.test {
     useJUnitPlatform()
 }

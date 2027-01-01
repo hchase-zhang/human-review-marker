@@ -22,21 +22,21 @@
         <action id="HumanReviewMarker.MarkAsQuestion"
                 class="io.github.hchasezhang.humanreviewmarker.editor.MarkAsQuestionAction"
                 text="Mark as Question">
-            <add-to-group group-id="EditorPopupMenu" anchor="first"/>
+            <add-to-group group-id="EditorPopupMenu" relative-to-action="HumanReviewMarker.MarkAsReviewed" anchor="after"/>
             <keyboard-shortcut keymap="$default" first-keystroke="control alt Q"/>
             <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt Q"/>
         </action>
         <action id="HumanReviewMarker.ClearMarksInSelection"
                 class="io.github.hchasezhang.humanreviewmarker.editor.ClearMarksInSelectionAction"
                 text="Clear Marks in Selection">
-            <add-to-group group-id="EditorPopupMenu" anchor="first"/>
+            <add-to-group group-id="EditorPopupMenu" relative-to-action="HumanReviewMarker.MarkAsQuestion" anchor="after"/>
             <keyboard-shortcut keymap="$default" first-keystroke="control alt U"/>
             <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt U"/>
         </action>
         <action id="HumanReviewMarker.ClearAllMarksInFile"
                 class="io.github.hchasezhang.humanreviewmarker.editor.ClearAllMarksInFileAction"
                 text="Clear All Marks in File">
-            <add-to-group group-id="EditorPopupMenu" anchor="first"/>
+            <add-to-group group-id="EditorPopupMenu" relative-to-action="HumanReviewMarker.ClearMarksInSelection" anchor="after"/>
         </action>
     </actions>
     <extensions defaultExtensionNs="com.intellij">

@@ -8,6 +8,7 @@ node_modules/**
 **/*.map
 tsconfig.json
 esbuild.js
+scripts/**
 DEVELOPMENT.md
 eslint.config.*
 vitest.config.*
