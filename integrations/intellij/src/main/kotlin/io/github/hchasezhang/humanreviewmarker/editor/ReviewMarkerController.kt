@@ -1,6 +1,7 @@
 package io.github.hchasezhang.humanreviewmarker.editor
 
 import com.intellij.openapi.Disposable
+import com.intellij.openapi.application.ApplicationActivationListener
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.Logger
@@ -13,19 +14,31 @@ import com.intellij.openapi.editor.event.EditorFactoryEvent
 import com.intellij.openapi.editor.event.EditorFactoryListener
 import com.intellij.openapi.editor.markup.RangeHighlighter
 import com.intellij.openapi.fileEditor.FileDocumentManager
+import com.intellij.openapi.fileEditor.FileDocumentManagerListener
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Computable
+import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.VirtualFileManager
+import com.intellij.openapi.vfs.newvfs.BulkFileListener
+import com.intellij.openapi.vfs.newvfs.events.VFileContentChangeEvent
+import com.intellij.openapi.vfs.newvfs.events.VFileEvent
+import com.intellij.openapi.wm.IdeFrame
+import com.intellij.util.Alarm
 import io.github.hchasezhang.humanreviewmarker.core.DocumentState
 import io.github.hchasezhang.humanreviewmarker.core.LinePosition
 import io.github.hchasezhang.humanreviewmarker.core.LineRange
 import io.github.hchasezhang.humanreviewmarker.core.Mark
+import io.github.hchasezhang.humanreviewmarker.core.MarkDraft
 import io.github.hchasezhang.humanreviewmarker.core.MarkOperationContext
 import io.github.hchasezhang.humanreviewmarker.core.MarkState
 import io.github.hchasezhang.humanreviewmarker.core.Selection
+import io.github.hchasezhang.humanreviewmarker.core.TextChange
 import io.github.hchasezhang.humanreviewmarker.core.applyMarkState
 import io.github.hchasezhang.humanreviewmarker.core.clearMarksInRange
+import io.github.hchasezhang.humanreviewmarker.core.computeLineChanges
+import io.github.hchasezhang.humanreviewmarker.core.mergeMarksOnSave
 import io.github.hchasezhang.humanreviewmarker.core.resolveDocumentState
 import io.github.hchasezhang.humanreviewmarker.core.selectionToLineRange
 import io.github.hchasezhang.humanreviewmarker.core.sha256Prefixed
@@ -36,14 +49,22 @@ import java.io.IOException
 import java.nio.file.Path
 import java.time.Instant
 import java.time.temporal.ChronoUnit
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Project-level coordinator for review marks: resolves workspace files,
- * renders persisted marks on editors, and handles the mark and clear commands
- * for documents in the clean state.
+ * Project-level coordinator for review marks:
+ * - resolves workspace files and renders persisted marks on clean editors;
+ * - keeps per-document in-memory mark drafts for dirty editors, updated from
+ *   document edits and dirty-state commands;
+ * - commits drafts to `marks.json` when a saved document returns to clean, and
+ *   retries failed commits in the background;
+ * - discards drafts for documents that return to clean, are closed, or are
+ *   explicitly reverted.
  */
 class ReviewMarkerController(private val project: Project) : Disposable {
     private val log = Logger.getInstance(ReviewMarkerController::class.java)
@@ -52,16 +73,82 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         logMessage = { message -> log.warn(message) },
     )
     private val resolver = IntelliJWorkspaceResolver(project)
+    private val session = DraftSession()
+    private val alarm = Alarm(Alarm.ThreadToUse.POOLED_THREAD, this)
     private val editorStates = ConcurrentHashMap<Editor, EditorRenderState>()
     private val requestedRootLoads = ConcurrentHashMap.newKeySet<Path>()
+    private val pendingRetryTasks = ConcurrentHashMap<String, Runnable>()
+    private val committingKeys = ConcurrentHashMap.newKeySet<String>()
+    private val reconcileInFlight = ConcurrentHashMap.newKeySet<String>()
+    private val reconcileRequested = ConcurrentHashMap.newKeySet<String>()
+    private val pendingPreChanges =
+        Collections.synchronizedMap(IdentityHashMap<Document, PendingPreChange>())
+    private val deferredCloseDocuments = ConcurrentHashMap<String, Document>()
+    private val reconcileAppliedCount = AtomicLong(0)
     private val disposed = AtomicBoolean(false)
 
     init {
+        registerEventListeners()
+        ApplicationManager.getApplication().invokeLater {
+            if (disposed.get() || project.isDisposed) {
+                return@invokeLater
+            }
+            refreshAllEditors()
+            reconcileAllOpenDocuments()
+        }
+    }
+
+    fun markSelection(editor: Editor, state: MarkState) {
+        runOnEdt { executeEditorCommand(editor, MarkCommand.MarkSelection(state)) }
+    }
+
+    fun clearSelection(editor: Editor) {
+        runOnEdt { executeEditorCommand(editor, MarkCommand.ClearSelection) }
+    }
+
+    fun clearFileMarks(editor: Editor) {
+        runOnEdt { executeEditorCommand(editor, MarkCommand.ClearAll) }
+    }
+
+    fun clearMarkBlock(editor: Editor, mark: Mark) {
+        runOnEdt {
+            executeEditorCommand(
+                editor,
+                MarkCommand.ClearBlock(LineRange(mark.startLine, mark.endLine)),
+            )
+        }
+    }
+
+    override fun dispose() {
+        if (!disposed.compareAndSet(false, true)) {
+            return
+        }
+        for (task in pendingRetryTasks.values.toList()) {
+            alarm.cancelRequest(task)
+        }
+        pendingRetryTasks.clear()
+        alarm.cancelAllRequests()
+        session.clear()
+        store.dispose()
+        editorStates.clear()
+        pendingPreChanges.clear()
+        deferredCloseDocuments.clear()
+        committingKeys.clear()
+        reconcileInFlight.clear()
+        reconcileRequested.clear()
+    }
+
+    private fun registerEventListeners() {
+        val application = ApplicationManager.getApplication()
         val editorFactory = EditorFactory.getInstance()
         editorFactory.eventMulticaster.addDocumentListener(
             object : DocumentListener {
+                override fun beforeDocumentChange(event: DocumentEvent) {
+                    handleBeforeDocumentChange(event)
+                }
+
                 override fun documentChanged(event: DocumentEvent) {
-                    renderEditorsForDocument(event.document)
+                    handleDocumentChanged(event)
                 }
             },
             this,
@@ -78,67 +165,55 @@ class ReviewMarkerController(private val project: Project) : Disposable {
             },
             this,
         )
-        ApplicationManager.getApplication().invokeLater {
-            if (disposed.get() || project.isDisposed) {
-                return@invokeLater
-            }
-            refreshAllEditors()
-        }
-    }
-
-    fun markSelection(editor: Editor, state: MarkState) {
-        runOnEdt {
-            val context = captureEditorContext(editor, requireSelection = true) ?: return@runOnEdt
-            val range = context.range ?: return@runOnEdt
-            runCleanTransaction(context) { currentMarks, lines ->
-                applyMarkState(
-                    currentMarks,
-                    lines,
-                    range.startLine,
-                    range.endLine,
-                    state,
-                    MarkOperationContext(currentTimestamp(), { UUID.randomUUID().toString() }),
-                )
-            }
-        }
-    }
-
-    fun clearSelection(editor: Editor) {
-        runOnEdt {
-            val context = captureEditorContext(editor, requireSelection = true) ?: return@runOnEdt
-            val range = context.range ?: return@runOnEdt
-            runCleanTransaction(context) { currentMarks, lines ->
-                clearMarksInRange(currentMarks, lines, range.startLine, range.endLine) {
-                    UUID.randomUUID().toString()
+        project.messageBus.connect(this).subscribe(
+            FileDocumentManagerListener.TOPIC,
+            object : FileDocumentManagerListener {
+                override fun fileContentReloaded(file: VirtualFile, document: Document) {
+                    application.invokeLater {
+                        if (disposed.get() || project.isDisposed) {
+                            return@invokeLater
+                        }
+                        scheduleReconcile(document)
+                        renderEditorsForDocument(document)
+                    }
                 }
-            }
-        }
-    }
 
-    fun clearFileMarks(editor: Editor) {
-        runOnEdt {
-            val context = captureEditorContext(editor, requireSelection = false) ?: return@runOnEdt
-            runCleanTransaction(context) { _, _ -> emptyList() }
-        }
-    }
-
-    fun clearMarkBlock(editor: Editor, mark: Mark) {
-        runOnEdt {
-            val context = captureEditorContext(editor, requireSelection = false) ?: return@runOnEdt
-            runCleanTransaction(context) { currentMarks, lines ->
-                clearMarksInRange(currentMarks, lines, mark.startLine, mark.endLine) {
-                    UUID.randomUUID().toString()
+                override fun unsavedDocumentDropped(document: Document) {
+                    val file = runWithReadAccess {
+                        FileDocumentManager.getInstance().getFile(document)
+                    } ?: return
+                    handleSavedSourceFile(file)
                 }
-            }
-        }
-    }
-
-    override fun dispose() {
-        if (!disposed.compareAndSet(false, true)) {
-            return
-        }
-        store.dispose()
-        editorStates.clear()
+            },
+        )
+        application.messageBus.connect(this).subscribe(
+            VirtualFileManager.VFS_CHANGES,
+            object : BulkFileListener {
+                override fun after(events: List<VFileEvent>) {
+                    if (disposed.get()) {
+                        return
+                    }
+                    for (event in events) {
+                        if (event is VFileContentChangeEvent && event.isFromSave) {
+                            handleSavedSourceFile(event.file)
+                        }
+                    }
+                }
+            },
+        )
+        application.messageBus.connect(this).subscribe(
+            ApplicationActivationListener.TOPIC,
+            object : ApplicationActivationListener {
+                override fun applicationActivated(ideFrame: IdeFrame) {
+                    application.invokeLater {
+                        if (disposed.get() || project.isDisposed) {
+                            return@invokeLater
+                        }
+                        triggerPendingCommitRetriesNow()
+                    }
+                }
+            },
+        )
     }
 
     private fun runOnEdt(action: () -> Unit) {
@@ -150,15 +225,320 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         }
     }
 
+    private fun <T> runWithReadAccess(action: () -> T): T {
+        val application = ApplicationManager.getApplication()
+        if (application.isReadAccessAllowed || application.isWriteAccessAllowed) {
+            return action()
+        }
+        return application.runReadAction(Computable { action() })
+    }
+
+    private fun fileKeyOf(resolved: ResolvedWorkspaceFile): String {
+        return resolved.rootDirectory.resolve(resolved.relativePath).normalize().toString()
+    }
+
+    private fun describeError(error: Throwable): String {
+        return error.message ?: error.javaClass.simpleName
+    }
+
+    // region Document events
+
+    private fun handleBeforeDocumentChange(event: DocumentEvent) {
+        if (disposed.get()) {
+            return
+        }
+        val document = event.document
+        val offset = event.offset
+        val oldLength = event.oldLength
+        if (offset < 0 || offset > document.textLength) {
+            return
+        }
+        val endOffset = (offset + oldLength).coerceAtMost(document.textLength)
+        val startLine = document.getLineNumber(offset)
+        val endLine = document.getLineNumber(endOffset)
+        pendingPreChanges[document] = PendingPreChange(
+            offset = offset,
+            oldLength = oldLength,
+            startLine = startLine,
+            startCharacter = offset - document.getLineStartOffset(startLine),
+            endLine = endLine,
+            endCharacter = endOffset - document.getLineStartOffset(endLine),
+        )
+    }
+
+    private fun handleDocumentChanged(event: DocumentEvent) {
+        if (disposed.get() || project.isDisposed) {
+            return
+        }
+        val document = event.document
+        val pending = pendingPreChanges.remove(document)
+        if (event.oldLength == 0 && event.newLength == 0) {
+            return
+        }
+        val file = FileDocumentManager.getInstance().getFile(document) ?: return
+        if (!file.isValid || file.isDirectory) {
+            return
+        }
+        val change = buildTextChange(document, event, pending) ?: return
+        val resolved = runWithReadAccess { resolver.resolve(file) } ?: return
+        val key = fileKeyOf(resolved)
+        if (store.isRootLoaded(resolved.rootDirectory)) {
+            session.applyDocumentChange(key, listOf(change), documentTextLines(document)) {
+                store.getMarks(resolved.rootDirectory, resolved.relativePath)
+            }
+            session.setState(key, DocumentState.DIRTY)
+            renderEditorsForDocument(document)
+        } else {
+            requestRootLoad(resolved.rootDirectory)
+        }
+        scheduleReconcile(document)
+    }
+
+    private fun buildTextChange(
+        document: Document,
+        event: DocumentEvent,
+        pending: PendingPreChange?,
+    ): TextChange? {
+        val newText = event.newFragment.toString()
+        if (pending != null && pending.offset == event.offset && pending.oldLength == event.oldLength) {
+            return TextChange(
+                startLine = pending.startLine,
+                startCharacter = pending.startCharacter,
+                endLine = pending.endLine,
+                endCharacter = pending.endCharacter,
+                text = newText,
+            )
+        }
+        val offset = event.offset
+        if (offset < 0 || offset > document.textLength) {
+            return null
+        }
+        val startLine = document.getLineNumber(offset)
+        val startPosition = LinePosition(
+            line = startLine,
+            character = offset - document.getLineStartOffset(startLine),
+        )
+        return textChangeFromFragments(startPosition, event.oldFragment.toString(), newText)
+    }
+
+    /**
+     * Lazy line view over the current document text so draft updates only read
+     * the lines covered by marks instead of copying the whole document.
+     */
+    private fun documentTextLines(document: Document): List<String> {
+        return object : AbstractList<String>() {
+            override val size: Int
+                get() = document.lineCount
+
+            override fun get(index: Int): String {
+                val start = document.getLineStartOffset(index)
+                val end = document.getLineEndOffset(index)
+                val effectiveStart = if (
+                    index == 0 && end > start && document.immutableCharSequence[start] == '\uFEFF'
+                ) {
+                    start + 1
+                } else {
+                    start
+                }
+                return document.immutableCharSequence.subSequence(effectiveStart, end).toString()
+            }
+        }
+    }
+
+    // endregion
+
+    // region Reconciliation
+
+    private fun reconcileAllOpenDocuments() {
+        val seenDocuments = HashSet<Document>()
+        for (editor in EditorFactory.getInstance().allEditors) {
+            if (editor.project == project && !editor.isViewer && seenDocuments.add(editor.document)) {
+                scheduleReconcile(editor.document)
+            }
+        }
+    }
+
+    /**
+     * Recomputes the clean/dirty state of an open document from the persisted
+     * source text, discards drafts that are no longer dirty, and aligns drafts
+     * for dirty documents that have none. Passes for one file are serialized
+     * and coalesced so edits made during a pass trigger exactly one follow-up.
+     */
+    private fun scheduleReconcile(document: Document) {
+        if (disposed.get() || project.isDisposed) {
+            return
+        }
+        val application = ApplicationManager.getApplication()
+        if (!application.isDispatchThread) {
+            application.invokeLater { scheduleReconcile(document) }
+            return
+        }
+        val file = FileDocumentManager.getInstance().getFile(document) ?: return
+        if (!file.isValid || file.isDirectory) {
+            return
+        }
+        val resolved = runWithReadAccess { resolver.resolve(file) } ?: return
+        val key = fileKeyOf(resolved)
+        if (!reconcileInFlight.add(key)) {
+            reconcileRequested.add(key)
+            return
+        }
+        val bufferText = document.text
+        val modificationStamp = document.modificationStamp
+        val isUnsaved = FileDocumentManager.getInstance().isDocumentUnsaved(document)
+        val hasDraft = session.draftFor(key) != null
+        val pendingSnapshot = session.pendingCommitFor(key)
+        application.executeOnPooledThread {
+            val sourceText = if (disposed.get() || project.isDisposed) {
+                null
+            } else {
+                try {
+                    runWithReadAccess { VfsUtilCore.loadText(file) }
+                } catch (error: Exception) {
+                    log.warn(
+                        "Failed to read source file ${resolved.relativePath}: ${describeError(error)}",
+                    )
+                    null
+                }
+            }
+            if (sourceText == null) {
+                application.invokeLater { finishReconcile(key, document) }
+                return@executeOnPooledThread
+            }
+            try {
+                store.ensureRootLoaded(resolved.rootDirectory)
+            } catch (error: Exception) {
+                log.warn(
+                    "Failed to load review marks for ${resolved.rootDirectory}: ${describeError(error)}",
+                )
+                application.invokeLater { finishReconcile(key, document) }
+                return@executeOnPooledThread
+            }
+            val state = resolveDocumentState(isUnsaved, bufferText, sourceText)
+            var computedChanges: List<TextChange>? = null
+            var bufferLines: List<String>? = null
+            if (state == DocumentState.DIRTY && !hasDraft) {
+                bufferLines = splitSourceTextLines(bufferText)
+                computedChanges = if (pendingSnapshot != null) {
+                    computeLineChanges(pendingSnapshot.savedLines, bufferLines)
+                } else {
+                    computeLineChanges(splitSourceTextLines(sourceText), bufferLines)
+                }
+            }
+            val finalChanges = computedChanges
+            val finalBufferLines = bufferLines
+            application.invokeLater {
+                if (disposed.get() || project.isDisposed) {
+                    finishReconcile(key, document)
+                    return@invokeLater
+                }
+                if (document.modificationStamp != modificationStamp) {
+                    finishReconcile(key, document, requestAgain = true)
+                    return@invokeLater
+                }
+                reconcileAppliedCount.incrementAndGet()
+                if (state == DocumentState.CLEAN) {
+                    session.setState(key, DocumentState.CLEAN)
+                    if (!committingKeys.contains(key) && session.draftFor(key) != null) {
+                        session.discardDraft(key)
+                    }
+                    renderEditorsForDocument(document)
+                    finishReconcile(key, document)
+                    return@invokeLater
+                }
+                session.setState(key, DocumentState.DIRTY)
+                if (session.draftFor(key) == null && finalChanges != null && finalBufferLines != null) {
+                    val pendingNow = session.pendingCommitFor(key)
+                    val changesToApply = if (pendingNow != null && pendingNow !== pendingSnapshot) {
+                        computeLineChanges(pendingNow.savedLines, finalBufferLines)
+                    } else {
+                        finalChanges
+                    }
+                    session.applyInitialDraft(
+                        key,
+                        changesToApply,
+                        finalBufferLines,
+                        pendingSnapshot,
+                    ) {
+                        store.getMarks(resolved.rootDirectory, resolved.relativePath)
+                    }
+                }
+                renderEditorsForDocument(document)
+                finishReconcile(key, document)
+            }
+        }
+    }
+
+    private fun finishReconcile(key: String, document: Document, requestAgain: Boolean = false) {
+        reconcileInFlight.remove(key)
+        if (disposed.get() || project.isDisposed) {
+            return
+        }
+        if (requestAgain || reconcileRequested.remove(key)) {
+            scheduleReconcile(document)
+        }
+    }
+
+    // endregion
+
+    // region Rendering
+
     private fun handleEditorCreated(editor: Editor) {
         if (editor.isViewer || editor.project != project) {
             return
         }
         renderEditor(editor)
+        scheduleReconcile(editor.document)
     }
 
     private fun handleEditorReleased(editor: Editor) {
         editorStates.remove(editor)
+        if (disposed.get()) {
+            return
+        }
+        val document = editor.document
+        val stillOpen = EditorFactory.getInstance().allEditors.any { other ->
+            other !== editor && other.document === document
+        }
+        if (stillOpen) {
+            return
+        }
+        val cleanup: () -> Unit = {
+            if (!disposed.get() && !project.isDisposed) {
+                val file = runWithReadAccess { FileDocumentManager.getInstance().getFile(document) }
+                if (file != null && file.isValid && !file.isDirectory) {
+                    val resolved = runWithReadAccess { resolver.resolve(file) }
+                    if (resolved != null) {
+                        val key = fileKeyOf(resolved)
+                        val hasDraft = session.draftFor(key) != null
+                        if (committingKeys.contains(key)) {
+                            if (hasDraft) {
+                                deferredCloseDocuments[key] = document
+                            } else {
+                                session.clearDocument(key)
+                                reconcileRequested.remove(key)
+                            }
+                        } else if (
+                            hasDraft &&
+                            !FileDocumentManager.getInstance().isDocumentUnsaved(document)
+                        ) {
+                            deferredCloseDocuments[key] = document
+                            startSaveCommit(file, resolved, key)
+                            if (!committingKeys.contains(key)) {
+                                deferredCloseDocuments.remove(key)
+                                session.clearDocument(key)
+                                reconcileRequested.remove(key)
+                            }
+                        } else {
+                            session.clearDocument(key)
+                            reconcileRequested.remove(key)
+                        }
+                    }
+                }
+            }
+            pendingPreChanges.remove(document)
+        }
+        runOnEdt(cleanup)
     }
 
     private fun renderEditorsForDocument(document: Document) {
@@ -199,8 +579,14 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         requestRootLoad(resolved.rootDirectory)
 
         val document = editor.document
+        val key = fileKeyOf(resolved)
         val persistedMarks = store.getMarks(resolved.rootDirectory, resolved.relativePath)
-        val validMarks = validateMarksAgainstDocument(document, persistedMarks)
+        val sourceMarks = if (session.stateFor(key) == DocumentState.DIRTY) {
+            session.draftFor(key)?.marks ?: persistedMarks
+        } else {
+            persistedMarks
+        }
+        val validMarks = validateMarksAgainstDocument(document, sourceMarks)
         val previousState = editorStates[editor]
         if (
             previousState != null &&
@@ -233,10 +619,6 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         }
     }
 
-    /**
-     * Validates persisted marks against the current document lines without
-     * copying the whole document; only marked line ranges are hashed.
-     */
     private fun validateMarksAgainstDocument(document: Document, marks: List<Mark>): List<Mark> {
         val lineCount = document.lineCount
         return marks
@@ -316,6 +698,287 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         }
     }
 
+    // endregion
+
+    // region Commands
+
+    private sealed interface MarkCommand {
+        val requiresSelection: Boolean
+
+        data class MarkSelection(val state: MarkState) : MarkCommand {
+            override val requiresSelection: Boolean get() = true
+        }
+
+        data object ClearSelection : MarkCommand {
+            override val requiresSelection: Boolean get() = true
+        }
+
+        data object ClearAll : MarkCommand {
+            override val requiresSelection: Boolean get() = false
+        }
+
+        data class ClearBlock(val range: LineRange) : MarkCommand {
+            override val requiresSelection: Boolean get() = false
+        }
+    }
+
+    private fun executeEditorCommand(editor: Editor, command: MarkCommand) {
+        if (disposed.get() || project.isDisposed) {
+            return
+        }
+        val context = captureEditorContext(editor, requireSelection = command.requiresSelection) ?: return
+        val commandRange = when (command) {
+            is MarkCommand.ClearBlock -> command.range
+            else -> context.range ?: return
+        }
+        val key = fileKeyOf(context.resolved)
+        if (isDirtyCommandPath(key, editor.document)) {
+            if (session.draftFor(key) != null) {
+                applyDraftCommand(key, editor.document, command, context, commandRange)
+            } else {
+                prepareDraftAndApplyCommand(editor, key, command, context)
+            }
+            return
+        }
+        runCleanCommand(key, command, commandRange, context)
+    }
+
+    private fun runCleanCommand(
+        key: String,
+        command: MarkCommand,
+        commandRange: LineRange,
+        context: EditorCommandContext,
+    ) {
+        if (!committingKeys.contains(key)) {
+            session.discardDraft(key)
+        }
+        val pendingCommit = session.pendingCommitFor(key)
+        runCleanStoreCommand(
+            key = key,
+            context = context,
+            pendingCommit = pendingCommit,
+            mergePendingDraft = command !is MarkCommand.ClearAll,
+        ) { currentMarks, lines ->
+            when (command) {
+                is MarkCommand.MarkSelection -> applyMarkState(
+                    currentMarks,
+                    lines,
+                    commandRange.startLine,
+                    commandRange.endLine,
+                    command.state,
+                    MarkOperationContext(currentTimestamp(), { UUID.randomUUID().toString() }),
+                )
+                MarkCommand.ClearSelection, is MarkCommand.ClearBlock -> clearMarksInRange(
+                    currentMarks,
+                    lines,
+                    commandRange.startLine,
+                    commandRange.endLine,
+                ) {
+                    UUID.randomUUID().toString()
+                }
+                MarkCommand.ClearAll -> emptyList()
+            }
+        }
+    }
+
+    private fun isDirtyCommandPath(key: String, document: Document): Boolean {
+        return when (session.stateFor(key)) {
+            DocumentState.DIRTY -> true
+            DocumentState.CLEAN -> false
+            null -> FileDocumentManager.getInstance().isDocumentUnsaved(document)
+        }
+    }
+
+    private fun applyDraftCommand(
+        key: String,
+        document: Document,
+        command: MarkCommand,
+        context: EditorCommandContext,
+        range: LineRange?,
+    ) {
+        val lines = context.lines
+        val newId = { UUID.randomUUID().toString() }
+        when (command) {
+            is MarkCommand.MarkSelection -> {
+                val targetRange = range ?: return
+                session.applyMarkCommand(
+                    key,
+                    lines,
+                    targetRange.startLine,
+                    targetRange.endLine,
+                    command.state,
+                    MarkOperationContext(currentTimestamp(), newId),
+                )
+            }
+            MarkCommand.ClearSelection, is MarkCommand.ClearBlock -> {
+                val targetRange = range ?: return
+                session.applyClearCommand(
+                    key,
+                    lines,
+                    targetRange.startLine,
+                    targetRange.endLine,
+                    newId,
+                )
+            }
+            MarkCommand.ClearAll -> session.applyClearAllCommand(key)
+        }
+        session.setState(key, DocumentState.DIRTY)
+        renderEditorsForDocument(document)
+        scheduleReconcile(document)
+    }
+
+    private fun prepareDraftAndApplyCommand(
+        editor: Editor,
+        key: String,
+        command: MarkCommand,
+        context: EditorCommandContext,
+    ) {
+        val document = editor.document
+        val modificationStamp = context.modificationStamp
+        val pendingSnapshot = session.pendingCommitFor(key)
+        val application = ApplicationManager.getApplication()
+        application.executeOnPooledThread {
+            if (disposed.get() || project.isDisposed) {
+                return@executeOnPooledThread
+            }
+            try {
+                store.ensureRootLoaded(context.resolved.rootDirectory)
+            } catch (error: Exception) {
+                log.warn(
+                    "Failed to load review marks for ${context.resolved.rootDirectory}: ${describeError(error)}",
+                )
+                application.invokeLater {
+                    if (!disposed.get() && !project.isDisposed) {
+                        scheduleReconcile(document)
+                    }
+                }
+                return@executeOnPooledThread
+            }
+            val sourceText = try {
+                runWithReadAccess { VfsUtilCore.loadText(context.file) }
+            } catch (error: Exception) {
+                log.warn(
+                    "Failed to read source file ${context.resolved.relativePath}: ${describeError(error)}",
+                )
+                null
+            }
+            if (sourceText == null) {
+                application.invokeLater {
+                    if (!disposed.get() && !project.isDisposed) {
+                        scheduleReconcile(document)
+                    }
+                }
+                return@executeOnPooledThread
+            }
+            val bufferLines = context.lines
+            val documentState = resolveDocumentState(context.isDirty, context.bufferText, sourceText)
+            val changes = if (documentState == DocumentState.CLEAN) {
+                emptyList()
+            } else if (pendingSnapshot != null) {
+                computeLineChanges(pendingSnapshot.savedLines, bufferLines)
+            } else {
+                computeLineChanges(splitSourceTextLines(sourceText), bufferLines)
+            }
+            application.invokeLater {
+                if (disposed.get() || project.isDisposed || editor.isDisposed) {
+                    return@invokeLater
+                }
+                if (document.modificationStamp != modificationStamp) {
+                    scheduleReconcile(document)
+                    return@invokeLater
+                }
+                val freshContext = captureEditorContext(
+                    editor,
+                    requireSelection = command.requiresSelection,
+                ) ?: return@invokeLater
+                if (fileKeyOf(freshContext.resolved) != key) {
+                    return@invokeLater
+                }
+                val effectiveRange = when (command) {
+                    is MarkCommand.ClearBlock -> command.range
+                    else -> freshContext.range ?: return@invokeLater
+                }
+                if (documentState == DocumentState.CLEAN) {
+                    session.setState(key, DocumentState.CLEAN)
+                    runCleanCommand(key, command, effectiveRange, freshContext)
+                    return@invokeLater
+                }
+                if (session.draftFor(key) == null) {
+                    session.applyInitialDraft(
+                        key,
+                        changes,
+                        bufferLines,
+                        pendingSnapshot,
+                    ) {
+                        store.getMarks(context.resolved.rootDirectory, context.resolved.relativePath)
+                    }
+                }
+                session.setState(key, DocumentState.DIRTY)
+                applyDraftCommand(key, document, command, freshContext, effectiveRange)
+            }
+        }
+    }
+
+    private fun runCleanStoreCommand(
+        key: String,
+        context: EditorCommandContext,
+        pendingCommit: PendingMarkCommit?,
+        mergePendingDraft: Boolean,
+        transform: (List<Mark>, List<String>) -> List<Mark>,
+    ) {
+        val application = ApplicationManager.getApplication()
+        val pendingDraft = if (mergePendingDraft) pendingCommit?.draft else null
+        application.executeOnPooledThread {
+            if (disposed.get() || project.isDisposed) {
+                return@executeOnPooledThread
+            }
+            try {
+                val isClean = application.runReadAction(
+                    Computable { isDocumentCleanOnDisk(context) },
+                )
+                if (!isClean || disposed.get() || project.isDisposed) {
+                    return@executeOnPooledThread
+                }
+                store.ensureRootLoaded(context.resolved.rootDirectory)
+                if (disposed.get() || project.isDisposed) {
+                    return@executeOnPooledThread
+                }
+                val status = store.updateFileMarks(
+                    context.resolved.rootDirectory,
+                    context.resolved.relativePath,
+                ) { currentMarks ->
+                    val baseMarks = if (pendingDraft != null) {
+                        mergeMarksOnSave(currentMarks, pendingDraft, context.lines)
+                    } else {
+                        currentMarks
+                    }
+                    transform(baseMarks, context.lines)
+                }
+                if (status == MarksTransactionStatus.FAILED) {
+                    log.warn("Failed to persist review marks for ${context.resolved.relativePath}")
+                    return@executeOnPooledThread
+                }
+                if (disposed.get() || project.isDisposed) {
+                    return@executeOnPooledThread
+                }
+                application.invokeLater {
+                    if (disposed.get() || project.isDisposed) {
+                        return@invokeLater
+                    }
+                    if (pendingCommit != null) {
+                        removePendingCommitIfSame(key, pendingCommit)
+                    }
+                    refreshAllEditors()
+                }
+            } catch (error: Exception) {
+                log.warn(
+                    "Failed to apply review marks command for ${context.resolved.relativePath}",
+                    error,
+                )
+            }
+        }
+    }
+
     private fun captureEditorContext(editor: Editor, requireSelection: Boolean): EditorCommandContext? {
         if (editor.isViewer) {
             return null
@@ -326,7 +989,10 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         )
     }
 
-    private fun captureEditorContextInReadAction(editor: Editor, requireSelection: Boolean): EditorCommandContext? {
+    private fun captureEditorContextInReadAction(
+        editor: Editor,
+        requireSelection: Boolean,
+    ): EditorCommandContext? {
         val document = editor.document
         val file = FileDocumentManager.getInstance().getFile(document) ?: return null
         if (!file.isValid || file.isDirectory) {
@@ -352,6 +1018,7 @@ class ReviewMarkerController(private val project: Project) : Disposable {
             lines = splitSourceTextLines(bufferText),
             range = lineRange,
             isDirty = FileDocumentManager.getInstance().isDocumentUnsaved(document),
+            modificationStamp = document.modificationStamp,
         )
     }
 
@@ -360,55 +1027,17 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         return LinePosition(line, offset - document.getLineStartOffset(line))
     }
 
-    private fun runCleanTransaction(
-        context: EditorCommandContext,
-        transform: (List<Mark>, List<String>) -> List<Mark>,
-    ) {
-        val application = ApplicationManager.getApplication()
-        application.executeOnPooledThread {
-            if (disposed.get() || project.isDisposed) {
-                return@executeOnPooledThread
-            }
-            try {
-                val isClean = application.runReadAction(
-                    Computable { isDocumentCleanOnDisk(context) },
-                )
-                if (!isClean || disposed.get() || project.isDisposed) {
-                    return@executeOnPooledThread
-                }
-                store.ensureRootLoaded(context.resolved.rootDirectory)
-                if (disposed.get() || project.isDisposed) {
-                    return@executeOnPooledThread
-                }
-                val status = store.updateFileMarks(
-                    context.resolved.rootDirectory,
-                    context.resolved.relativePath,
-                ) { currentMarks ->
-                    transform(currentMarks, context.lines)
-                }
-                if (status == MarksTransactionStatus.FAILED) {
-                    log.warn("Failed to persist review marks for ${context.resolved.relativePath}")
-                    return@executeOnPooledThread
-                }
-                if (disposed.get() || project.isDisposed) {
-                    return@executeOnPooledThread
-                }
-                application.invokeLater {
-                    if (disposed.get() || project.isDisposed) {
-                        return@invokeLater
-                    }
-                    refreshAllEditors()
-                }
-            } catch (error: Exception) {
-                log.warn("Failed to apply review marks command for ${context.resolved.relativePath}", error)
-            }
-        }
-    }
-
     private fun isDocumentCleanOnDisk(context: EditorCommandContext): Boolean {
-        val document = FileDocumentManager.getInstance().getDocument(context.file) ?: return false
-        val currentDirty = FileDocumentManager.getInstance().isDocumentUnsaved(document)
-        if (currentDirty != context.isDirty || document.text != context.bufferText) {
+        val fileDocumentManager = FileDocumentManager.getInstance()
+        val document = fileDocumentManager.getDocument(context.file) ?: return false
+        val currentDirty = fileDocumentManager.isDocumentUnsaved(document)
+        if (currentDirty != context.isDirty) {
+            return false
+        }
+        if (
+            document.modificationStamp != context.modificationStamp ||
+            document.text != context.bufferText
+        ) {
             return false
         }
         val sourceText = try {
@@ -419,9 +1048,407 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         return resolveDocumentState(currentDirty, context.bufferText, sourceText) == DocumentState.CLEAN
     }
 
+    // endregion
+
+    // region Save commit and pending retries
+
+    private fun handleSavedSourceFile(file: VirtualFile) {
+        if (disposed.get() || project.isDisposed || !file.isValid || file.isDirectory) {
+            return
+        }
+        val application = ApplicationManager.getApplication()
+        application.invokeLater {
+            if (disposed.get() || project.isDisposed || !file.isValid) {
+                return@invokeLater
+            }
+            val resolved = runWithReadAccess { resolver.resolve(file) } ?: return@invokeLater
+            val key = fileKeyOf(resolved)
+            if (session.draftFor(key) == null || committingKeys.contains(key)) {
+                return@invokeLater
+            }
+            startSaveCommit(file, resolved, key)
+        }
+    }
+
+    private fun startSaveCommit(
+        file: VirtualFile,
+        resolved: ResolvedWorkspaceFile,
+        key: String,
+    ) {
+        val fileDocumentManager = FileDocumentManager.getInstance()
+        val document = runWithReadAccess { fileDocumentManager.getDocument(file) } ?: return
+        val draft = session.draftFor(key) ?: return
+        val capturedRevision = session.revisionFor(key)
+        val capturedModificationStamp = runWithReadAccess { document.modificationStamp }
+        val capturedBufferText = runWithReadAccess { document.text }
+        if (!runWithReadAccess { fileDocumentManager.isDocumentUnsaved(document) }) {
+            session.setState(key, DocumentState.CLEAN)
+            refreshAllEditors()
+        }
+        committingKeys.add(key)
+        val application = ApplicationManager.getApplication()
+        application.executeOnPooledThread {
+            val sourceText = try {
+                runWithReadAccess { VfsUtilCore.loadText(file) }
+            } catch (error: Exception) {
+                log.warn(
+                    "Failed to read saved source file ${resolved.relativePath}: ${describeError(error)}",
+                )
+                null
+            }
+            if (sourceText == null) {
+                application.invokeLater {
+                    committingKeys.remove(key)
+                    if (disposed.get() || project.isDisposed) {
+                        return@invokeLater
+                    }
+                    settleCommitSourceUnavailable(document, key, capturedRevision)
+                }
+                return@executeOnPooledThread
+            }
+            application.invokeLater {
+                if (disposed.get() || project.isDisposed) {
+                    committingKeys.remove(key)
+                    return@invokeLater
+                }
+                val currentText = runWithReadAccess { document.text }
+                val currentModificationStamp = runWithReadAccess { document.modificationStamp }
+                val currentUnsaved = runWithReadAccess {
+                    fileDocumentManager.isDocumentUnsaved(document)
+                }
+                val unchangedSinceCapture =
+                    currentModificationStamp == capturedModificationStamp &&
+                        currentText == capturedBufferText
+                if (
+                    !unchangedSinceCapture ||
+                    resolveDocumentState(currentUnsaved, currentText, sourceText) != DocumentState.CLEAN
+                ) {
+                    session.setState(
+                        key,
+                        if (session.draftFor(key) != null) DocumentState.DIRTY else DocumentState.CLEAN,
+                    )
+                    committingKeys.remove(key)
+                    refreshAllEditors()
+                    scheduleReconcile(document)
+                    return@invokeLater
+                }
+                if (session.revisionFor(key) != capturedRevision) {
+                    session.discardDraft(key)
+                    session.setState(key, DocumentState.CLEAN)
+                    committingKeys.remove(key)
+                    refreshAllEditors()
+                    scheduleReconcile(document)
+                    return@invokeLater
+                }
+                startCommitTransaction(resolved, key, draft, capturedRevision, sourceText)
+            }
+        }
+    }
+
+    private fun startCommitTransaction(
+        resolved: ResolvedWorkspaceFile,
+        key: String,
+        draft: MarkDraft,
+        capturedRevision: Long,
+        sourceText: String,
+    ) {
+        val application = ApplicationManager.getApplication()
+        application.executeOnPooledThread {
+            if (disposed.get() || project.isDisposed) {
+                application.invokeLater { committingKeys.remove(key) }
+                return@executeOnPooledThread
+            }
+            var revisionChanged = false
+            val savedLines = splitSourceTextLines(sourceText)
+            val status = try {
+                store.ensureRootLoaded(resolved.rootDirectory)
+                store.updateFileMarks(resolved.rootDirectory, resolved.relativePath) { currentMarks ->
+                    if (disposed.get() || session.revisionFor(key) != capturedRevision) {
+                        revisionChanged = true
+                        return@updateFileMarks currentMarks
+                    }
+                    mergeMarksOnSave(currentMarks, draft, savedLines)
+                }
+            } catch (error: Exception) {
+                log.warn(
+                    "Failed to commit review marks for ${resolved.relativePath}: ${describeError(error)}",
+                )
+                MarksTransactionStatus.FAILED
+            }
+            application.invokeLater {
+                committingKeys.remove(key)
+                if (disposed.get() || project.isDisposed) {
+                    return@invokeLater
+                }
+                settleSaveCommit(resolved, key, draft, capturedRevision, status, revisionChanged, sourceText)
+            }
+        }
+    }
+
+    private fun settleSaveCommit(
+        resolved: ResolvedWorkspaceFile,
+        key: String,
+        draft: MarkDraft,
+        capturedRevision: Long,
+        status: MarksTransactionStatus,
+        revisionChanged: Boolean,
+        sourceText: String,
+    ) {
+        if (revisionChanged) {
+            session.setState(
+                key,
+                if (session.draftFor(key) != null) DocumentState.DIRTY else DocumentState.CLEAN,
+            )
+            refreshAllEditors()
+            finishDeferredCloseCleanup(key)
+            return
+        }
+        if (session.revisionFor(key) != capturedRevision) {
+            if (status == MarksTransactionStatus.WRITTEN || status == MarksTransactionStatus.UNCHANGED) {
+                removePendingCommit(key)
+            }
+            session.setState(
+                key,
+                if (session.draftFor(key) != null) DocumentState.DIRTY else DocumentState.CLEAN,
+            )
+            refreshAllEditors()
+            finishDeferredCloseCleanup(key)
+            return
+        }
+        when (status) {
+            MarksTransactionStatus.WRITTEN, MarksTransactionStatus.UNCHANGED -> {
+                session.discardDraft(key)
+                removePendingCommit(key)
+                session.setState(key, DocumentState.CLEAN)
+                refreshAllEditors()
+            }
+            MarksTransactionStatus.FAILED -> {
+                log.warn(
+                    "Failed to commit review marks for ${resolved.relativePath}; scheduling retry.",
+                )
+                val savedLines = splitSourceTextLines(sourceText)
+                session.discardDraft(key)
+                session.setState(key, DocumentState.CLEAN)
+                cancelPendingRetry(key)
+                val entry = session.enqueuePendingCommit(
+                    key,
+                    resolved.rootDirectory,
+                    resolved.relativePath,
+                    draft,
+                    savedLines,
+                )
+                schedulePendingCommitRetry(entry, COMMIT_RETRY_DELAYS_MILLISECONDS.first())
+                refreshAllEditors()
+            }
+        }
+        finishDeferredCloseCleanup(key)
+    }
+
+    private fun finishDeferredCloseCleanup(key: String) {
+        val document = deferredCloseDocuments.remove(key) ?: return
+        if (disposed.get() || project.isDisposed) {
+            return
+        }
+        val stillOpen = EditorFactory.getInstance().allEditors.any { editor ->
+            editor.project == project && !editor.isViewer && editor.document === document
+        }
+        if (stillOpen) {
+            return
+        }
+        session.clearDocument(key)
+        reconcileRequested.remove(key)
+    }
+
+    private fun settleCommitSourceUnavailable(
+        document: Document,
+        key: String,
+        capturedRevision: Long,
+    ) {
+        if (session.revisionFor(key) == capturedRevision) {
+            val documentStillUnsaved = FileDocumentManager.getInstance().isDocumentUnsaved(document)
+            if (!documentStillUnsaved) {
+                session.discardDraft(key)
+                session.setState(key, DocumentState.CLEAN)
+            } else {
+                session.setState(key, DocumentState.DIRTY)
+            }
+        } else {
+            session.setState(
+                key,
+                if (session.draftFor(key) != null) DocumentState.DIRTY else DocumentState.CLEAN,
+            )
+        }
+        refreshAllEditors()
+        finishDeferredCloseCleanup(key)
+    }
+
+    private fun schedulePendingCommitRetry(entry: PendingMarkCommit, delayMilliseconds: Long) {
+        if (disposed.get() || session.pendingCommitFor(entry.key) !== entry) {
+            return
+        }
+        cancelPendingRetry(entry.key)
+        val application = ApplicationManager.getApplication()
+        val task = object : Runnable {
+            override fun run() {
+                pendingRetryTasks.remove(entry.key, this)
+                application.invokeLater {
+                    if (disposed.get() || project.isDisposed) {
+                        return@invokeLater
+                    }
+                    if (session.pendingCommitFor(entry.key) !== entry) {
+                        return@invokeLater
+                    }
+                    runPendingCommitRetry(entry)
+                }
+            }
+        }
+        pendingRetryTasks[entry.key] = task
+        alarm.addRequest(task, delayMilliseconds)
+    }
+
+    private fun cancelPendingRetry(key: String) {
+        pendingRetryTasks.remove(key)?.let { task -> alarm.cancelRequest(task) }
+    }
+
+    private fun triggerPendingCommitRetriesNow() {
+        if (disposed.get() || project.isDisposed) {
+            return
+        }
+        for (entry in session.pendingCommitsSnapshot()) {
+            if (!entry.retryInFlight && session.pendingCommitFor(entry.key) === entry) {
+                schedulePendingCommitRetry(entry, 0L)
+            }
+        }
+    }
+
+    private fun runPendingCommitRetry(entry: PendingMarkCommit) {
+        if (disposed.get() || entry.retryInFlight) {
+            return
+        }
+        if (session.pendingCommitFor(entry.key) !== entry) {
+            return
+        }
+        entry.retryInFlight = true
+        val application = ApplicationManager.getApplication()
+        application.executeOnPooledThread {
+            if (disposed.get() || project.isDisposed) {
+                application.invokeLater { entry.retryInFlight = false }
+                return@executeOnPooledThread
+            }
+            val sourcePath = entry.rootDirectory.resolve(entry.relativePath)
+            var sourceMissing = false
+            var sourceReadFailed = false
+            val sourceFile = try {
+                runWithReadAccess {
+                    LocalFileSystem.getInstance().findFileByNioFile(sourcePath)
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (sourceFile == null || !sourceFile.isValid || sourceFile.isDirectory) {
+                sourceMissing = true
+            }
+            val sourceText: String? = if (sourceFile == null || sourceMissing) {
+                null
+            } else {
+                try {
+                    runWithReadAccess { VfsUtilCore.loadText(sourceFile) }
+                } catch (_: Exception) {
+                    sourceReadFailed = true
+                    null
+                }
+            }
+            if (sourceText == null) {
+                application.invokeLater {
+                    if (disposed.get() || project.isDisposed) {
+                        return@invokeLater
+                    }
+                    entry.retryInFlight = false
+                    if (session.pendingCommitFor(entry.key) !== entry) {
+                        return@invokeLater
+                    }
+                    if (sourceMissing) {
+                        cancelPendingRetry(entry.key)
+                        session.removePendingCommit(entry.key)
+                        refreshAllEditors()
+                    } else if (sourceReadFailed) {
+                        scheduleRetryAfterFailure(entry)
+                    }
+                }
+                return@executeOnPooledThread
+            }
+            val savedLines = splitSourceTextLines(sourceText)
+            val status = try {
+                store.ensureRootLoaded(entry.rootDirectory)
+                store.updateFileMarks(entry.rootDirectory, entry.relativePath) { currentMarks ->
+                    if (disposed.get() || session.pendingCommitFor(entry.key) !== entry) {
+                        return@updateFileMarks currentMarks
+                    }
+                    mergeMarksOnSave(currentMarks, entry.draft, savedLines)
+                }
+            } catch (error: Exception) {
+                log.warn(
+                    "Failed to retry review marks commit for ${entry.relativePath}: ${describeError(error)}",
+                )
+                MarksTransactionStatus.FAILED
+            }
+            application.invokeLater {
+                if (disposed.get() || project.isDisposed) {
+                    return@invokeLater
+                }
+                entry.retryInFlight = false
+                if (session.pendingCommitFor(entry.key) !== entry) {
+                    return@invokeLater
+                }
+                if (status == MarksTransactionStatus.WRITTEN || status == MarksTransactionStatus.UNCHANGED) {
+                    cancelPendingRetry(entry.key)
+                    session.removePendingCommit(entry.key)
+                    refreshAllEditors()
+                } else {
+                    scheduleRetryAfterFailure(entry)
+                }
+            }
+        }
+    }
+
+    private fun scheduleRetryAfterFailure(entry: PendingMarkCommit) {
+        entry.retryCount += 1
+        val nextDelay = COMMIT_RETRY_DELAYS_MILLISECONDS.getOrNull(entry.retryCount)
+        if (nextDelay != null) {
+            schedulePendingCommitRetry(entry, nextDelay)
+        } else {
+            log.warn(
+                "Review marks commit for ${entry.relativePath} stays pending until focus or marks reload.",
+            )
+        }
+    }
+
+    private fun removePendingCommit(key: String) {
+        cancelPendingRetry(key)
+        session.removePendingCommit(key)
+    }
+
+    private fun removePendingCommitIfSame(key: String, expected: PendingMarkCommit) {
+        if (session.pendingCommitFor(key) === expected) {
+            cancelPendingRetry(key)
+            session.removePendingCommit(key)
+        }
+    }
+
+    // endregion
+
     private fun currentTimestamp(): String {
         return Instant.now().truncatedTo(ChronoUnit.MILLIS).toString()
     }
+
+    private data class PendingPreChange(
+        val offset: Int,
+        val oldLength: Int,
+        val startLine: Int,
+        val startCharacter: Int,
+        val endLine: Int,
+        val endCharacter: Int,
+    )
 
     private data class EditorRenderState(
         val marks: List<Mark>,
@@ -435,9 +1462,35 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         val lines: List<String>,
         val range: LineRange?,
         val isDirty: Boolean,
+        val modificationStamp: Long,
     )
 
+
+    internal fun isRootLoadedForTest(file: VirtualFile): Boolean {
+        val resolved = runWithReadAccess { resolver.resolve(file) } ?: return false
+        return store.isRootLoaded(resolved.rootDirectory)
+    }
+
+    internal fun documentStateForTest(file: VirtualFile): DocumentState? {
+        val resolved = runWithReadAccess { resolver.resolve(file) } ?: return null
+        return session.stateFor(fileKeyOf(resolved))
+    }
+
+    internal fun hasDraftForTest(file: VirtualFile): Boolean {
+        val resolved = runWithReadAccess { resolver.resolve(file) } ?: return false
+        return session.draftFor(fileKeyOf(resolved)) != null
+    }
+
+    internal fun draftMarksForTest(file: VirtualFile): List<Mark>? {
+        val resolved = runWithReadAccess { resolver.resolve(file) } ?: return null
+        return session.draftFor(fileKeyOf(resolved))?.marks
+    }
+
+    internal fun reconcileAppliedCountForTest(): Long = reconcileAppliedCount.get()
+
     companion object {
+        private val COMMIT_RETRY_DELAYS_MILLISECONDS = longArrayOf(2_000L, 5_000L, 15_000L)
+
         fun getInstance(project: Project): ReviewMarkerController = project.service()
     }
 }
