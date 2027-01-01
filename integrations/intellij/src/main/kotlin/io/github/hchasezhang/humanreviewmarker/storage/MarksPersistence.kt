@@ -7,7 +7,9 @@ import io.github.hchasezhang.humanreviewmarker.core.createEmptyMarksFile
 import io.github.hchasezhang.humanreviewmarker.core.parseMarksFile
 import io.github.hchasezhang.humanreviewmarker.core.serializeMarksFile
 import java.nio.file.AccessDeniedException
+import java.nio.file.FileSystemException
 import java.nio.file.Path
+import java.util.UUID
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -21,9 +23,12 @@ enum class MarksTransactionStatus {
 /**
  * Persists a single marks.json through serialized read-modify-write
  * transactions. Every transaction re-reads the latest file from disk, applies
- * the change to that data, and replaces the file atomically via a temporary
- * file in the same directory. Corrupt or unreadable files are logged and
- * retried later without dropping the cached marks or overwriting the file.
+ * the change to that data, and replaces the file atomically via a unique
+ * temporary file in the same directory. Corrupt or unreadable files are logged
+ * and retried later without dropping the cached marks or overwriting the file.
+ *
+ * Lock order is always `stateLock` then `retryLock`; callbacks and host file
+ * refresh hooks run after releasing both locks.
  */
 class MarksPersistence(
     private val filePath: Path,
@@ -32,19 +37,23 @@ class MarksPersistence(
     private val logMessage: (String) -> Unit,
     private val retryDelayMilliseconds: Long = DEFAULT_RETRY_DELAY_MILLISECONDS,
     private val retryScheduler: MarksRetryScheduler = DefaultMarksRetryScheduler,
+    private val onRetryCacheUpdated: (cacheChanged: Boolean, recoveredFromFailure: Boolean) -> Unit = { _, _ -> },
 ) {
     private val stateLock = ReentrantLock()
+    private val retryLock = Any()
 
     @Volatile
     private var data: MarksFile = createEmptyMarksFile()
 
-    @Volatile
+    // Both fields below are guarded by retryLock.
     private var retryFuture: ScheduledFuture<*>? = null
+    private var retryGeneration = 0L
+
+    // Guarded by stateLock; true after a failed disk read until a successful read clears it.
+    private var hadReadFailure = false
 
     @Volatile
     private var disposed = false
-
-    private var temporaryFileCounter = 0L
 
     /** Reads the latest file into the cache; missing files load as empty. */
     fun load() {
@@ -52,12 +61,12 @@ class MarksPersistence(
     }
 
     /**
-     * Re-reads the file into the cache through the same serialized queue as
+     * Re-reads the file into the cache through the same serialized lock as
      * transactions. Returns false when the file is unreadable or corrupt, in
      * which case the previous cache is preserved and a retry is scheduled.
      */
     fun refreshFromDisk(): Boolean {
-        return stateLock.withLock { refreshFromDiskNow() }
+        return stateLock.withLock { refreshFromDiskNow().succeeded }
     }
 
     /**
@@ -72,6 +81,7 @@ class MarksPersistence(
                 return@withLock false
             }
             val latest = readDiskFile() ?: return@withLock false
+            hadReadFailure = false
             clearRetryTimer()
             val content = serializeMarksFile(latest)
             if (content == serializeMarksFile(data)) {
@@ -93,34 +103,71 @@ class MarksPersistence(
     /**
      * Runs `mutate` against the latest file read from disk, then writes the
      * result atomically unless its serialized form already matches the file.
-     * Transactions for this marks file are executed one at a time.
+     * Transactions for this marks file are serialized by `stateLock`; the host
+     * refresh hook runs after releasing `stateLock`.
      */
     fun runTransaction(mutate: (MarksFile) -> MarksFile): MarksTransactionStatus {
-        return stateLock.withLock { executeTransaction(mutate) }
+        val status = stateLock.withLock { executeTransaction(mutate) }
+        if (status == MarksTransactionStatus.WRITTEN) {
+            try {
+                adapter.onFileReplaced(filePath)
+            } catch (error: Exception) {
+                logMessage("[store] Failed to refresh $filePath: ${describeError(error)}")
+            }
+        }
+        return status
     }
 
+    /**
+     * Marks this persistence disposed and cancels scheduled retries without
+     * waiting for an in-flight disk transaction on `stateLock`, so disposing on
+     * the EDT never blocks behind background IO. An already running transaction
+     * finishes its atomic rename; subsequent transactions see `disposed`.
+     */
     fun dispose() {
-        stateLock.withLock {
-            disposed = true
-            clearRetryTimer()
+        disposed = true
+        synchronized(retryLock) {
+            retryGeneration += 1
+            retryFuture?.cancel(false)
+            retryFuture = null
         }
     }
 
-    private fun refreshFromDiskNow(): Boolean {
+    private data class CacheRefreshResult(
+        val succeeded: Boolean,
+        val cacheChanged: Boolean,
+        val recoveredFromFailure: Boolean,
+    )
+
+    /** Caller must hold `stateLock`. */
+    private fun refreshFromDiskNow(): CacheRefreshResult {
         if (disposed) {
-            return false
+            return CacheRefreshResult(succeeded = false, cacheChanged = false, recoveredFromFailure = false)
         }
-        val latest = readDiskFile() ?: return false
+        val recoveredFromFailure = hadReadFailure
+        val latest = readDiskFile()
+            ?: return CacheRefreshResult(succeeded = false, cacheChanged = false, recoveredFromFailure = false)
+        if (disposed) {
+            return CacheRefreshResult(succeeded = false, cacheChanged = false, recoveredFromFailure = false)
+        }
+        hadReadFailure = false
         clearRetryTimer()
+        val cacheChanged = serializeMarksFile(latest) != serializeMarksFile(data)
         data = latest
-        return true
+        return CacheRefreshResult(
+            succeeded = true,
+            cacheChanged = cacheChanged,
+            recoveredFromFailure = recoveredFromFailure,
+        )
     }
 
+    /** Caller must hold `stateLock`. */
     private fun executeTransaction(mutate: (MarksFile) -> MarksFile): MarksTransactionStatus {
         if (disposed) {
             return MarksTransactionStatus.FAILED
         }
         val latest = readDiskFile() ?: return MarksTransactionStatus.FAILED
+        hadReadFailure = false
         clearRetryTimer()
         val latestContent = serializeMarksFile(latest)
         val next = try {
@@ -151,10 +198,12 @@ class MarksPersistence(
         return MarksTransactionStatus.WRITTEN
     }
 
+    /** Caller must hold `stateLock`. */
     private fun readDiskFile(): MarksFile? {
         val raw = try {
             adapter.readText(filePath)
         } catch (error: Exception) {
+            hadReadFailure = true
             logMessage("[store] Failed to read $filePath: ${describeError(error)}")
             scheduleRetry()
             return null
@@ -165,6 +214,7 @@ class MarksPersistence(
         return try {
             parseMarksFile(raw)
         } catch (error: Exception) {
+            hadReadFailure = true
             logMessage("[store] Failed to parse $filePath: ${describeError(error)}")
             scheduleRetry()
             null
@@ -173,8 +223,9 @@ class MarksPersistence(
 
     private fun writeAtomically(content: String) {
         adapter.ensureDirectory(directoryPath)
-        val temporaryPath = filePath.resolveSibling("${filePath.fileName}.${ProcessHandle.current().pid()}-${temporaryFileCounter}.tmp")
-        temporaryFileCounter += 1
+        val temporaryPath = filePath.resolveSibling(
+            "${filePath.fileName}.${ProcessHandle.current().pid()}-${UUID.randomUUID()}.tmp",
+        )
         try {
             adapter.writeText(temporaryPath, content)
             renameWithRetry(temporaryPath)
@@ -186,11 +237,6 @@ class MarksPersistence(
             }
             throw error
         }
-        try {
-            adapter.onFileReplaced(filePath)
-        } catch (error: Exception) {
-            logMessage("[store] Failed to refresh $filePath: ${describeError(error)}")
-        }
     }
 
     private fun renameWithRetry(temporaryPath: Path) {
@@ -199,8 +245,10 @@ class MarksPersistence(
             try {
                 adapter.rename(temporaryPath, filePath)
                 return
-            } catch (error: AccessDeniedException) {
-                if (failedAttempts >= RENAME_RETRY_DELAYS_MILLISECONDS.size) {
+            } catch (error: FileSystemException) {
+                if (!isRetryableRenameFailure(error) ||
+                    failedAttempts >= RENAME_RETRY_DELAYS_MILLISECONDS.size
+                ) {
                     throw error
                 }
                 val delayMilliseconds = RENAME_RETRY_DELAYS_MILLISECONDS[failedAttempts]
@@ -215,19 +263,62 @@ class MarksPersistence(
         }
     }
 
+    private fun isRetryableRenameFailure(error: FileSystemException): Boolean {
+        if (error is AccessDeniedException) {
+            return true
+        }
+        val detail = "${error.reason.orEmpty()} ${error.message.orEmpty()}".lowercase()
+        return SHARING_VIOLATION_MARKERS.any { marker -> detail.contains(marker) }
+    }
+
+    /** Caller must hold `stateLock`; `retryLock` may be acquired inside it. */
     private fun scheduleRetry() {
-        if (disposed || retryFuture != null) {
+        synchronized(retryLock) {
+            if (disposed || retryFuture != null) {
+                return
+            }
+            retryGeneration += 1
+            val generation = retryGeneration
+            val future = retryScheduler.schedule(retryDelayMilliseconds) {
+                runScheduledRetry(generation)
+            }
+            if (disposed || retryGeneration != generation) {
+                future.cancel(false)
+            } else {
+                retryFuture = future
+            }
+        }
+    }
+
+    private fun runScheduledRetry(generation: Long) {
+        val shouldRun = synchronized(retryLock) {
+            if (disposed || retryGeneration != generation) {
+                false
+            } else {
+                retryFuture = null
+                retryGeneration += 1
+                true
+            }
+        }
+        if (!shouldRun) {
             return
         }
-        retryFuture = retryScheduler.schedule(retryDelayMilliseconds) {
-            retryFuture = null
-            refreshFromDisk()
+        val outcome = stateLock.withLock { refreshFromDiskNow() }
+        if (
+            !disposed &&
+            outcome.succeeded &&
+            (outcome.cacheChanged || outcome.recoveredFromFailure)
+        ) {
+            onRetryCacheUpdated(outcome.cacheChanged, outcome.recoveredFromFailure)
         }
     }
 
     private fun clearRetryTimer() {
-        retryFuture?.cancel(false)
-        retryFuture = null
+        synchronized(retryLock) {
+            retryGeneration += 1
+            retryFuture?.cancel(false)
+            retryFuture = null
+        }
     }
 
     private fun describeError(error: Throwable): String {
@@ -244,6 +335,18 @@ class MarksPersistence(
 
     companion object {
         const val DEFAULT_RETRY_DELAY_MILLISECONDS = 2000L
-        private val RENAME_RETRY_DELAYS_MILLISECONDS = longArrayOf(25L, 50L, 100L, 200L)
+        private val RENAME_RETRY_DELAYS_MILLISECONDS = longArrayOf(25L, 50L, 100L, 200L, 300L)
+        private val SHARING_VIOLATION_MARKERS = listOf(
+            "being used",
+            "in use",
+            "sharing violation",
+            "sharing",
+            "locked",
+            "另一个程序正在使用",
+            "正在使用此文件",
+            "正由另一进程使用",
+            "进程无法访问",
+            "文件被占用",
+        )
     }
 }

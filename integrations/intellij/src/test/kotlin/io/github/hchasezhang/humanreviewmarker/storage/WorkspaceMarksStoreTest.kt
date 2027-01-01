@@ -18,16 +18,18 @@ import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Collections
 import java.util.Comparator
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class WorkspaceMarksStoreTest {
     @TempDir
     lateinit var tempDirectory: Path
 
-    private val logMessages = mutableListOf<String>()
+    private val logMessages = Collections.synchronizedList(mutableListOf<String>())
     private val createdStores = mutableListOf<WorkspaceMarksStore>()
 
     @AfterEach
@@ -306,11 +308,15 @@ class WorkspaceMarksStoreTest {
         assertEquals(listOf("m1"), store.getMarks(root, "src/a.ts").map { it.id })
     }
 
-    private fun createStore(adapter: MarksStorageAdapter = LocalMarksStorageAdapter()): WorkspaceMarksStore {
+    private fun createStore(
+        adapter: MarksStorageAdapter = LocalMarksStorageAdapter(),
+        retryScheduler: MarksRetryScheduler = DefaultMarksRetryScheduler,
+    ): WorkspaceMarksStore {
         val store = WorkspaceMarksStore(
             storageAdapter = adapter,
             logMessage = { message -> logMessages.add(message) },
             retryDelayMilliseconds = 10_000L,
+            retryScheduler = retryScheduler,
         )
         createdStores.add(store)
         return store
@@ -354,5 +360,145 @@ class WorkspaceMarksStoreTest {
             }
             LocalMarksStorageAdapter().writeText(filePath, content)
         }
+    }
+
+    @Test
+    fun `slow write on one root does not block other roots or cache reads on storeLock`() {
+        val rootA = createRootDirectory("root-a")
+        val rootB = createRootDirectory("root-b")
+        val writeEntered = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        val blockWrites = AtomicBoolean(false)
+        val delegate = LocalMarksStorageAdapter()
+        val adapter = object : MarksStorageAdapter by delegate {
+            override fun writeText(filePath: Path, content: String) {
+                if (filePath.toString().startsWith(rootA.toString()) && blockWrites.compareAndSet(true, false)) {
+                    writeEntered.countDown()
+                    releaseWrite.await(15, TimeUnit.SECONDS)
+                }
+                delegate.writeText(filePath, content)
+            }
+        }
+        val store = createStore(adapter)
+        store.updateFileMarks(rootA, "src/a.ts") { listOf(createMark("a1")) }
+        store.updateFileMarks(rootB, "src/b.ts") { listOf(createMark("b1")) }
+
+        val executor = Executors.newFixedThreadPool(4) { runnable ->
+            Thread(runnable, "store-lock-scope-test").apply { isDaemon = true }
+        }
+        try {
+            blockWrites.set(true)
+            val slowWrite = executor.submit<MarksTransactionStatus> {
+                store.updateFileMarks(rootA, "src/a.ts") { listOf(createMark("a2")) }
+            }
+            assertTrue(writeEntered.await(5, TimeUnit.SECONDS))
+
+            val cacheRead = executor.submit<List<String>> {
+                store.getMarks(rootA, "src/a.ts").map { it.id }
+            }
+            assertEquals(listOf("a1"), cacheRead.get(1, TimeUnit.SECONDS))
+
+            val otherRootWrite = executor.submit<MarksTransactionStatus> {
+                store.updateFileMarks(rootB, "src/b.ts") { listOf(createMark("b2")) }
+            }
+            assertEquals(MarksTransactionStatus.WRITTEN, otherRootWrite.get(2, TimeUnit.SECONDS))
+
+            val otherRootReload = executor.submit<Boolean> {
+                store.reloadRoot(rootB)
+            }
+            assertFalse(otherRootReload.get(2, TimeUnit.SECONDS))
+
+            releaseWrite.countDown()
+            assertEquals(MarksTransactionStatus.WRITTEN, slowWrite.get(5, TimeUnit.SECONDS))
+        } finally {
+            releaseWrite.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `two independent stores writing the same root do not collide on temporary files`() {
+        val root = createRootDirectory("shared-root")
+        val firstRenameEntered = CountDownLatch(1)
+        val releaseFirstRename = CountDownLatch(1)
+        val blockFirstRename = AtomicBoolean(true)
+        val delegate = LocalMarksStorageAdapter()
+        val adapter = object : MarksStorageAdapter by delegate {
+            override fun rename(sourcePath: Path, targetPath: Path) {
+                if (blockFirstRename.compareAndSet(true, false)) {
+                    firstRenameEntered.countDown()
+                    releaseFirstRename.await(15, TimeUnit.SECONDS)
+                }
+                delegate.rename(sourcePath, targetPath)
+            }
+        }
+        val storeOne = createStore(adapter)
+        val storeTwo = createStore(adapter)
+        storeOne.ensureRootLoaded(root)
+        storeTwo.ensureRootLoaded(root)
+
+        val executor = Executors.newFixedThreadPool(2) { runnable ->
+            Thread(runnable, "dual-store-temp-test").apply { isDaemon = true }
+        }
+        try {
+            // Each store instance re-reads on its own; cross-process read-modify-write
+            // merge locking is a separate contract topic (P2-6d). This verifies
+            // unique temporary files, atomic replacement, and independent renames.
+            val firstFuture = executor.submit<MarksTransactionStatus> {
+                storeOne.updateFileMarks(root, "src/a.ts") { listOf(createMark("from-one")) }
+            }
+            assertTrue(firstRenameEntered.await(5, TimeUnit.SECONDS))
+
+            val secondFuture = executor.submit<MarksTransactionStatus> {
+                storeTwo.updateFileMarks(root, "src/b.ts") { listOf(createMark("from-two")) }
+            }
+            assertEquals(MarksTransactionStatus.WRITTEN, secondFuture.get(5, TimeUnit.SECONDS))
+
+            releaseFirstRename.countDown()
+            assertEquals(MarksTransactionStatus.WRITTEN, firstFuture.get(5, TimeUnit.SECONDS))
+
+            val parsed = parseMarksFile(Files.readString(marksFilePath(root)))
+            assertEquals(listOf("from-one"), parsed.files.getValue("src/a.ts").marks.map { it.id })
+            val leftoverTempFiles = Files.list(marksDirectoryPath(root)).use { paths ->
+                paths.filter { it.fileName.toString().endsWith(".tmp") }.toList()
+            }
+            assertTrue(leftoverTempFiles.isEmpty())
+        } finally {
+            releaseFirstRename.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `background timer cache updates reach store callback with canonical root path`() {
+        val root = createRootDirectory("retry-callback-root")
+        val manualScheduler = ManualMarksRetryScheduler()
+        try {
+            val store = createStore(retryScheduler = manualScheduler)
+            store.ensureRootLoaded(root)
+            store.updateFileMarks(root, "src/a.ts") { listOf(createMark("before")) }
+            val callbackRoots = Collections.synchronizedList(mutableListOf<Path>())
+            store.onBackgroundCacheUpdated = { callbackRoot -> callbackRoots.add(callbackRoot) }
+
+            Files.writeString(marksFilePath(root), "{ broken", StandardCharsets.UTF_8)
+            assertFalse(store.reloadRoot(root))
+            assertEquals(1, manualScheduler.pendingCount())
+
+            val recoveredFile = MarksFile(
+                files = mapOf("src/a.ts" to FileMarks(listOf(createMark("after-recovery")))),
+            )
+            Files.writeString(marksFilePath(root), serializeMarksFile(recoveredFile), StandardCharsets.UTF_8)
+            assertTrue(manualScheduler.runNext())
+
+            assertEquals(listOf(root), callbackRoots.toList())
+            assertEquals(listOf("after-recovery"), store.getMarks(root, "src/a.ts").map { it.id })
+            assertFalse(store.reloadRoot(root))
+        } finally {
+            manualScheduler.shutdown()
+        }
+    }
+
+    private fun marksDirectoryPath(rootDirectory: Path): Path {
+        return rootDirectory.resolve(MARKS_DIRECTORY)
     }
 }

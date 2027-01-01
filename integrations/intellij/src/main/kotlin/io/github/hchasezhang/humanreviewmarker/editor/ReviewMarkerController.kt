@@ -113,6 +113,14 @@ class ReviewMarkerController @JvmOverloads constructor(
     private val disposed = AtomicBoolean(false)
 
     init {
+        store.onBackgroundCacheUpdated = {
+            ApplicationManager.getApplication().invokeLater {
+                if (!disposed.get() && !project.isDisposed) {
+                    triggerPendingCommitRetriesNow()
+                    refreshAllEditors()
+                }
+            }
+        }
         registerEventListeners()
         ApplicationManager.getApplication().invokeLater {
             if (disposed.get() || project.isDisposed) {
@@ -146,6 +154,7 @@ class ReviewMarkerController @JvmOverloads constructor(
         pendingRetryTasks.clear()
         alarm.cancelAllRequests()
         session.clear()
+        store.onBackgroundCacheUpdated = {}
         store.dispose()
         editorStates.clear()
         pendingPreChanges.clear()
@@ -1318,6 +1327,9 @@ class ReviewMarkerController @JvmOverloads constructor(
         if (!shouldPrune) {
             return 0
         }
+        // Source lines and document cleanliness were read outside the store
+        // transaction; inside the transaction only pure in-memory checks run.
+        val sourceLines = splitSourceTextLines(sourceText)
         var removedCount = 0
         val status = try {
             store.updateFileMarks(rootDirectory, relativePath) { currentMarks ->
@@ -1325,30 +1337,6 @@ class ReviewMarkerController @JvmOverloads constructor(
                     removedCount = 0
                     return@updateFileMarks currentMarks
                 }
-                val currentSourceText = loadSourceTextForPrune(virtualFile, sourcePath)
-                if (currentSourceText == null || currentSourceText != sourceText) {
-                    removedCount = 0
-                    return@updateFileMarks currentMarks
-                }
-                val currentSnapshot = readOpenDocumentSnapshot(virtualFile)
-                if (currentSnapshot != null) {
-                    val stillPrunable = shouldPruneStaleMarks(
-                        StaleMarkCleanupInput(
-                            relativePath = relativePath,
-                            hasMarks = true,
-                            document = OpenSourceDocumentSnapshot(
-                                currentSnapshot.isDirty,
-                                currentSnapshot.bufferText,
-                                currentSourceText,
-                            ),
-                        ),
-                    )
-                    if (!stillPrunable) {
-                        removedCount = 0
-                        return@updateFileMarks currentMarks
-                    }
-                }
-                val sourceLines = splitSourceTextLines(currentSourceText)
                 val validMarks = validateMarksAgainstLines(currentMarks, sourceLines)
                 removedCount = currentMarks.size - validMarks.size
                 validMarks
@@ -1668,34 +1656,59 @@ class ReviewMarkerController @JvmOverloads constructor(
         val application = ApplicationManager.getApplication()
         val pendingDraft = if (mergePendingDraft) pendingCommit?.draft else null
         application.executeOnPooledThread {
-            if (disposed.get() || project.isDisposed) {
-                return@executeOnPooledThread
-            }
+            val maxAttempts = CLEAN_COMMAND_RETRY_DELAYS_MILLISECONDS.size + 1
             try {
-                val isClean = application.runReadAction(
-                    Computable { isDocumentCleanOnDisk(context) },
-                )
-                if (!isClean || disposed.get() || project.isDisposed) {
-                    return@executeOnPooledThread
-                }
-                store.ensureRootLoaded(context.resolved.rootDirectory)
-                if (disposed.get() || project.isDisposed) {
-                    return@executeOnPooledThread
-                }
-                val status = store.updateFileMarks(
-                    context.resolved.rootDirectory,
-                    context.resolved.relativePath,
-                ) { currentMarks ->
-                    val baseMarks = if (pendingDraft != null) {
-                        mergeMarksOnSave(currentMarks, pendingDraft, context.lines)
-                    } else {
-                        currentMarks
+                var persisted = false
+                for (attempt in 0 until maxAttempts) {
+                    if (disposed.get() || project.isDisposed) {
+                        return@executeOnPooledThread
                     }
-                    transform(baseMarks, context.lines)
+                    if (attempt > 0) {
+                        try {
+                            Thread.sleep(CLEAN_COMMAND_RETRY_DELAYS_MILLISECONDS[attempt - 1])
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            return@executeOnPooledThread
+                        }
+                        if (disposed.get() || project.isDisposed) {
+                            return@executeOnPooledThread
+                        }
+                    }
+                    val isClean = application.runReadAction(
+                        Computable { isDocumentCleanOnDisk(context) },
+                    )
+                    if (!isClean) {
+                        if (attempt == 0) {
+                            return@executeOnPooledThread
+                        }
+                        log.warn(
+                            "Stopped retrying review marks command for ${context.resolved.relativePath} because the document is no longer clean.",
+                        )
+                        return@executeOnPooledThread
+                    }
+                    val status = store.updateFileMarks(
+                        context.resolved.rootDirectory,
+                        context.resolved.relativePath,
+                    ) { currentMarks ->
+                        val baseMarks = if (pendingDraft != null) {
+                            mergeMarksOnSave(currentMarks, pendingDraft, context.lines)
+                        } else {
+                            currentMarks
+                        }
+                        transform(baseMarks, context.lines)
+                    }
+                    if (status != MarksTransactionStatus.FAILED) {
+                        persisted = true
+                        break
+                    }
+                    log.warn(
+                        "Failed to persist review marks for ${context.resolved.relativePath} (attempt ${attempt + 1}/$maxAttempts).",
+                    )
                 }
-                if (status == MarksTransactionStatus.FAILED) {
-                    log.warn("Failed to persist review marks for ${context.resolved.relativePath}")
-                    return@executeOnPooledThread
+                if (!persisted) {
+                    log.warn(
+                        "Giving up persisting review marks for ${context.resolved.relativePath} after $maxAttempts attempts.",
+                    )
                 }
                 if (disposed.get() || project.isDisposed) {
                     return@executeOnPooledThread
@@ -1704,7 +1717,7 @@ class ReviewMarkerController @JvmOverloads constructor(
                     if (disposed.get() || project.isDisposed) {
                         return@invokeLater
                     }
-                    if (pendingCommit != null) {
+                    if (persisted && pendingCommit != null) {
                         removePendingCommitIfSame(key, pendingCommit)
                     }
                     refreshAllEditors()
@@ -2428,10 +2441,6 @@ class ReviewMarkerController @JvmOverloads constructor(
 
     internal fun isReconcileIdleForTest(): Boolean = reconcileInFlight.isEmpty()
 
-    internal fun handlePathRenameForTest(oldPath: String, newPath: String, fromRefresh: Boolean) {
-        handlePathRename(oldPath, newPath, fromRefresh)
-    }
-
     internal fun dispatchVfsEventForTest(event: VFileEvent) {
         dispatchVfsEvent(event)
     }
@@ -2442,6 +2451,7 @@ class ReviewMarkerController @JvmOverloads constructor(
 
     companion object {
         private val COMMIT_RETRY_DELAYS_MILLISECONDS = longArrayOf(2_000L, 5_000L, 15_000L)
+        private val CLEAN_COMMAND_RETRY_DELAYS_MILLISECONDS = longArrayOf(150L, 600L, 2_000L)
         private const val DELETED_SOURCE_SETTLE_MILLISECONDS = 150L
         private const val SAVE_HANDOFF_TIMEOUT_MILLISECONDS = 5_000L
 

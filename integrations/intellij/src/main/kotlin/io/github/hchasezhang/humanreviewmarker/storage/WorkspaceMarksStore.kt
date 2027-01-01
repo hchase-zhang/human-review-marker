@@ -28,8 +28,9 @@ data class PathRename(
  *
  * Reads come from the per-root cache kept in sync with the file. All writes go
  * through read-modify-write transactions in [MarksPersistence], so concurrent
- * operations for one root are serialized and applied to the latest on-disk
- * content.
+ * operations for one root are serialized by that persistence instance's lock.
+ * `storeLock` only protects the `entries`/`rootKeys` maps and `disposed` flag;
+ * disk IO and transactions never run while holding `storeLock`.
  *
  * Root directories are keyed by a stable key resolved once on first load (the
  * real path when available, otherwise the normalized absolute path). Reads and
@@ -50,13 +51,16 @@ open class WorkspaceMarksStore(
     @Volatile
     private var disposed = false
 
+    /**
+     * Invoked on a background retry thread after a delayed read recovers from a
+     * failure or changes the cached marks. Never called while holding `stateLock`
+     * or `storeLock`; listeners should post UI work to the UI thread.
+     */
+    @Volatile
+    var onBackgroundCacheUpdated: (rootDirectory: Path) -> Unit = {}
+
     open fun ensureRootLoaded(rootDirectory: Path) {
-        synchronized(storeLock) {
-            if (disposed) {
-                return
-            }
-            loadedEntryLocked(rootDirectory)
-        }
+        findOrLoadEntry(rootDirectory)
     }
 
     fun isRootLoaded(rootDirectory: Path): Boolean {
@@ -79,13 +83,8 @@ open class WorkspaceMarksStore(
      * corrupt files keep the previous cache and rely on delayed retries.
      */
     fun reloadRoot(rootDirectory: Path): Boolean {
-        synchronized(storeLock) {
-            if (disposed) {
-                return false
-            }
-            val entry = loadedEntryLocked(rootDirectory)
-            return entry.persistence.reloadIfExternallyChanged()
-        }
+        val entry = findOrLoadEntry(rootDirectory) ?: return false
+        return entry.persistence.reloadIfExternallyChanged()
     }
 
     /**
@@ -98,22 +97,17 @@ open class WorkspaceMarksStore(
         relativePath: String,
         mutate: (List<Mark>) -> List<Mark>,
     ): MarksTransactionStatus {
-        synchronized(storeLock) {
-            if (disposed) {
-                return MarksTransactionStatus.FAILED
+        val entry = findOrLoadEntry(rootDirectory) ?: return MarksTransactionStatus.FAILED
+        return entry.persistence.runTransaction { current ->
+            val currentMarks = current.files[relativePath]?.marks ?: emptyList()
+            val nextMarks = mutate(currentMarks)
+            val files = current.files.toMutableMap()
+            if (nextMarks.isEmpty()) {
+                files.remove(relativePath)
+            } else {
+                files[relativePath] = FileMarks(nextMarks.map { it.copy() })
             }
-            val entry = loadedEntryLocked(rootDirectory)
-            return entry.persistence.runTransaction { current ->
-                val currentMarks = current.files[relativePath]?.marks ?: emptyList()
-                val nextMarks = mutate(currentMarks)
-                val files = current.files.toMutableMap()
-                if (nextMarks.isEmpty()) {
-                    files.remove(relativePath)
-                } else {
-                    files[relativePath] = FileMarks(nextMarks.map { it.copy() })
-                }
-                current.copy(files = files)
-            }
+            current.copy(files = files)
         }
     }
 
@@ -130,21 +124,17 @@ open class WorkspaceMarksStore(
         rootDirectory: Path,
         relativePaths: List<String>,
     ): MarksDeletionResult {
-        synchronized(storeLock) {
-            if (disposed) {
-                return MarksDeletionResult(MarksTransactionStatus.FAILED, 0)
+        val entry = findOrLoadEntry(rootDirectory)
+            ?: return MarksDeletionResult(MarksTransactionStatus.FAILED, 0)
+        var removedMarks = 0
+        val status = entry.persistence.runTransaction { current ->
+            val files = current.files.toMutableMap()
+            for (relativePath in relativePaths) {
+                removedMarks += removeMarksUnderPath(files, relativePath)
             }
-            val entry = loadedEntryLocked(rootDirectory)
-            var removedMarks = 0
-            val status = entry.persistence.runTransaction { current ->
-                val files = current.files.toMutableMap()
-                for (relativePath in relativePaths) {
-                    removedMarks += removeMarksUnderPath(files, relativePath)
-                }
-                current.copy(files = files)
-            }
-            return MarksDeletionResult(status, removedMarks)
+            current.copy(files = files)
         }
+        return MarksDeletionResult(status, removedMarks)
     }
 
     /**
@@ -154,17 +144,16 @@ open class WorkspaceMarksStore(
      * root, restoring the old entries when the new root cannot be written.
      */
     fun renamePaths(renames: List<PathRename>) {
-        synchronized(storeLock) {
+        for (rename in renames) {
             if (disposed) {
                 return
             }
-            for (rename in renames) {
-                migrateSingleRename(rename)
-            }
+            migrateSingleRename(rename)
         }
     }
 
     fun removeRoots(rootDirectories: List<Path>) {
+        val removedEntries = mutableListOf<RootEntry>()
         synchronized(storeLock) {
             if (disposed) {
                 return
@@ -173,27 +162,37 @@ open class WorkspaceMarksStore(
                 val rootKey = cachedRootKey(rootDirectory)
                 val entry = entries.remove(rootKey) ?: continue
                 entry.disposed = true
-                entry.persistence.dispose()
+                removedEntries.add(entry)
                 rootKeys.entries.removeIf { it.value == rootKey }
             }
+        }
+        for (entry in removedEntries) {
+            entry.persistence.dispose()
         }
     }
 
     fun dispose() {
+        val entriesToDispose: List<RootEntry>
         synchronized(storeLock) {
+            if (disposed) {
+                return
+            }
             disposed = true
-            for (entry in entries.values) {
+            entriesToDispose = entries.values.toList()
+            for (entry in entriesToDispose) {
                 entry.disposed = true
-                entry.persistence.dispose()
             }
             entries.clear()
             rootKeys.clear()
         }
+        for (entry in entriesToDispose) {
+            entry.persistence.dispose()
+        }
     }
 
     private fun migrateSingleRename(rename: PathRename) {
-        val oldEntry = loadedEntryLocked(rename.oldRootDirectory)
-        val newEntry = loadedEntryLocked(rename.newRootDirectory)
+        val oldEntry = findOrLoadEntry(rename.oldRootDirectory) ?: return
+        val newEntry = findOrLoadEntry(rename.newRootDirectory) ?: return
         if (oldEntry === newEntry && rename.oldRelativePath == rename.newRelativePath) {
             return
         }
@@ -252,18 +251,20 @@ open class WorkspaceMarksStore(
         return entry?.takeIf { it.loaded && !it.disposed }
     }
 
-    /**
-     * Caller must hold [storeLock]. Resolves the root key once and returns the
-     * loaded entry, creating or loading it when needed.
-     */
-    private fun loadedEntryLocked(rootDirectory: Path): RootEntry {
-        val rootKey = resolveRootKeyLocked(rootDirectory)
-        val entry = entries.computeIfAbsent(rootKey) { createEntry(rootDirectory) }
-        if (!entry.loaded) {
-            entry.persistence.load()
-            entry.loaded = true
+    private fun findOrLoadEntry(rootDirectory: Path): RootEntry? {
+        val entry = entryForLoading(rootDirectory) ?: return null
+        entry.ensureLoaded()
+        return entry.takeUnless { it.disposed }
+    }
+
+    private fun entryForLoading(rootDirectory: Path): RootEntry? {
+        synchronized(storeLock) {
+            if (disposed) {
+                return null
+            }
+            val rootKey = resolveRootKeyLocked(rootDirectory)
+            return entries.getOrPut(rootKey) { createEntry(rootDirectory) }
         }
-        return entry
     }
 
     private fun createEntry(rootDirectory: Path): RootEntry {
@@ -275,6 +276,9 @@ open class WorkspaceMarksStore(
             logMessage = logMessage,
             retryDelayMilliseconds = retryDelayMilliseconds,
             retryScheduler = retryScheduler,
+            onRetryCacheUpdated = { _, _ ->
+                onBackgroundCacheUpdated(rootDirectory)
+            },
         )
         return RootEntry(persistence)
     }
@@ -312,11 +316,26 @@ open class WorkspaceMarksStore(
     }
 
     private class RootEntry(val persistence: MarksPersistence) {
+        private val loadLock = Any()
+
         @Volatile
         var loaded: Boolean = false
 
         @Volatile
         var disposed: Boolean = false
+
+        fun ensureLoaded() {
+            if (loaded || disposed) {
+                return
+            }
+            synchronized(loadLock) {
+                if (loaded || disposed) {
+                    return
+                }
+                persistence.load()
+                loaded = true
+            }
+        }
     }
 
     private data class MovedFileMarks(

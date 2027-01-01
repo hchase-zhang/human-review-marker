@@ -30,9 +30,8 @@ interface MarksStorageAdapter {
 
     /**
      * Called after a marks file was replaced atomically. Host adapters refresh
-     * their file caches (for example the IntelliJ VFS) here. The hook runs
-     * synchronously while store locks are held, so implementations must not
-     * block waiting for another thread such as the UI thread.
+     * their file caches (for example the IntelliJ VFS) here. The hook runs on
+     * the writing thread after transaction and store locks are released.
      */
     fun onFileReplaced(filePath: Path) {}
 }

@@ -4,9 +4,11 @@ import io.github.hchasezhang.humanreviewmarker.core.FileMarks
 import io.github.hchasezhang.humanreviewmarker.core.Mark
 import io.github.hchasezhang.humanreviewmarker.core.MarkState
 import io.github.hchasezhang.humanreviewmarker.core.MARKS_DIRECTORY
+import io.github.hchasezhang.humanreviewmarker.core.MarksFile
 import io.github.hchasezhang.humanreviewmarker.core.createEmptyMarksFile
 import io.github.hchasezhang.humanreviewmarker.core.hashMarkedLines
 import io.github.hchasezhang.humanreviewmarker.core.parseMarksFile
+import io.github.hchasezhang.humanreviewmarker.core.serializeMarksFile
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -16,18 +18,23 @@ import org.junit.jupiter.api.io.TempDir
 import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.AccessDeniedException
+import java.nio.file.FileSystemException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Collections
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MarksPersistenceTest {
     @TempDir
     lateinit var tempDirectory: Path
 
-    private val logMessages = mutableListOf<String>()
+    private val logMessages = Collections.synchronizedList(mutableListOf<String>())
     private val persistentInstances = mutableListOf<MarksPersistence>()
 
     @AfterEach
@@ -284,6 +291,7 @@ class MarksPersistenceTest {
         adapter: MarksStorageAdapter = LocalMarksStorageAdapter(),
         retryScheduler: MarksRetryScheduler = DefaultMarksRetryScheduler,
         retryDelayMilliseconds: Long = 10_000L,
+        onRetryCacheUpdated: (cacheChanged: Boolean, recoveredFromFailure: Boolean) -> Unit = { _, _ -> },
     ): MarksPersistence {
         val persistence = MarksPersistence(
             filePath = marksFilePath(),
@@ -292,6 +300,7 @@ class MarksPersistenceTest {
             logMessage = { message -> logMessages.add(message) },
             retryDelayMilliseconds = retryDelayMilliseconds,
             retryScheduler = retryScheduler,
+            onRetryCacheUpdated = onRetryCacheUpdated,
         )
         persistentInstances.add(persistence)
         return persistence
@@ -326,10 +335,184 @@ class MarksPersistenceTest {
     }
 
     private class RecordingAdapter : MarksStorageAdapter by LocalMarksStorageAdapter() {
-        val replacedFiles = mutableListOf<Path>()
+        val replacedFiles = CopyOnWriteArrayList<Path>()
 
         override fun onFileReplaced(filePath: Path) {
             replacedFiles.add(filePath)
         }
+    }
+
+    @Test
+    fun `retries sharing violation FileSystemException with localized reason`() {
+        val localAdapter = LocalMarksStorageAdapter()
+        var renameAttempts = 0
+        val retryingAdapter = object : MarksStorageAdapter by localAdapter {
+            override fun rename(sourcePath: Path, targetPath: Path) {
+                renameAttempts += 1
+                if (renameAttempts == 1) {
+                    throw FileSystemException(
+                        targetPath.toString(),
+                        null,
+                        "另一个程序正在使用此文件，进程无法访问。",
+                    )
+                }
+                localAdapter.rename(sourcePath, targetPath)
+            }
+        }
+        val persistence = createPersistence(adapter = retryingAdapter)
+
+        val status = persistence.runTransaction { current ->
+            current.copy(files = current.files + ("src/a.ts" to FileMarks(listOf(createMark("m1")))))
+        }
+
+        assertEquals(MarksTransactionStatus.WRITTEN, status)
+        assertEquals(2, renameAttempts)
+        assertEquals(listOf("m1"), parseMarksFile(Files.readString(marksFilePath())).files.getValue("src/a.ts").marks.map { it.id })
+    }
+
+    @Test
+    fun `non sharing FileSystemException is not blindly retried`() {
+        var renameAttempts = 0
+        val failingAdapter = object : MarksStorageAdapter by LocalMarksStorageAdapter() {
+            override fun rename(sourcePath: Path, targetPath: Path) {
+                renameAttempts += 1
+                throw FileSystemException(targetPath.toString(), null, "Invalid argument")
+            }
+        }
+        val persistence = createPersistence(adapter = failingAdapter)
+
+        val status = persistence.runTransaction { current ->
+            current.copy(files = current.files + ("src/a.ts" to FileMarks(listOf(createMark("m1")))))
+        }
+
+        assertEquals(MarksTransactionStatus.FAILED, status)
+        assertEquals(1, renameAttempts)
+        assertFalse(Files.exists(marksFilePath()))
+        val leftoverTempFiles = Files.list(marksDirectoryPath()).use { paths ->
+            paths.filter { it.fileName.toString().endsWith(".tmp") }.toList()
+        }
+        assertTrue(leftoverTempFiles.isEmpty())
+    }
+
+    @Test
+    fun `background retry timer updates cache and notifies callback for changes and failure recovery`() {
+        val manualScheduler = ManualMarksRetryScheduler()
+        val callbacks = CopyOnWriteArrayList<Pair<Boolean, Boolean>>()
+        try {
+            val persistence = createPersistence(
+                retryScheduler = manualScheduler,
+                retryDelayMilliseconds = 50L,
+                onRetryCacheUpdated = { changed, recovered ->
+                    callbacks.add(changed to recovered)
+                },
+            )
+            persistence.load()
+            persistence.runTransaction { current ->
+                current.copy(files = current.files + ("src/a.ts" to FileMarks(listOf(createMark("m1")))))
+            }
+
+            Files.writeString(marksFilePath(), "{ broken", StandardCharsets.UTF_8)
+            assertFalse(persistence.reloadIfExternallyChanged())
+            assertEquals(1, manualScheduler.pendingCount())
+
+            val repairedFile = MarksFile(
+                files = mapOf("src/a.ts" to FileMarks(listOf(createMark("repaired")))),
+            )
+            Files.writeString(marksFilePath(), serializeMarksFile(repairedFile), StandardCharsets.UTF_8)
+            assertTrue(manualScheduler.runNext())
+
+            assertEquals(listOf(true to true), callbacks.toList())
+            assertEquals(listOf("repaired"), persistence.getMarksForFile("src/a.ts").map { it.id })
+            assertFalse(persistence.reloadIfExternallyChanged())
+            assertEquals(0, manualScheduler.pendingCount())
+
+            Files.writeString(marksFilePath(), "{ broken again", StandardCharsets.UTF_8)
+            assertFalse(persistence.reloadIfExternallyChanged())
+            assertEquals(1, manualScheduler.pendingCount())
+            Files.writeString(marksFilePath(), serializeMarksFile(persistence.getData()), StandardCharsets.UTF_8)
+
+            assertTrue(manualScheduler.runNext())
+            assertEquals(listOf(true to true, false to true), callbacks.toList())
+            assertEquals(0, manualScheduler.pendingCount())
+        } finally {
+            manualScheduler.shutdown()
+        }
+    }
+
+    @Test
+    fun `dispose returns without waiting for a blocked write transaction`() {
+        val writeEntered = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        val blockWrites = AtomicBoolean(false)
+        val localDelegate = LocalMarksStorageAdapter()
+        val adapter = object : MarksStorageAdapter by localDelegate {
+            override fun writeText(filePath: Path, content: String) {
+                if (blockWrites.compareAndSet(true, false)) {
+                    writeEntered.countDown()
+                    releaseWrite.await(15, TimeUnit.SECONDS)
+                }
+                localDelegate.writeText(filePath, content)
+            }
+        }
+        val persistence = createPersistence(adapter = adapter)
+        val executor = Executors.newFixedThreadPool(2) { runnable ->
+            Thread(runnable, "persistence-block-test").apply { isDaemon = true }
+        }
+        try {
+            blockWrites.set(true)
+            val transactionFuture = executor.submit<MarksTransactionStatus> {
+                persistence.runTransaction { current ->
+                    current.copy(files = current.files + ("src/a.ts" to FileMarks(listOf(createMark("m1")))))
+                }
+            }
+            assertTrue(writeEntered.await(5, TimeUnit.SECONDS))
+
+            val disposeFuture = executor.submit<Boolean> {
+                persistence.dispose()
+                true
+            }
+            assertEquals(true, disposeFuture.get(1, TimeUnit.SECONDS))
+
+            releaseWrite.countDown()
+            transactionFuture.get(5, TimeUnit.SECONDS)
+        } finally {
+            releaseWrite.countDown()
+            executor.shutdownNow()
+        }
+    }
+}
+
+internal class ManualMarksRetryScheduler : MarksRetryScheduler {
+    private data class ScheduledTask(
+        val task: () -> Unit,
+        val handle: ScheduledFuture<*>,
+    )
+
+    private val tasks = CopyOnWriteArrayList<ScheduledTask>()
+    private val futureExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "manual-marks-retry-future").apply { isDaemon = true }
+    }
+
+    override fun schedule(delayMilliseconds: Long, task: () -> Unit): ScheduledFuture<*> {
+        val handle = futureExecutor.schedule({}, 1, TimeUnit.DAYS)
+        tasks.add(ScheduledTask(task, handle))
+        return handle
+    }
+
+    fun pendingCount(): Int = tasks.size
+
+    fun runNext(): Boolean {
+        if (tasks.isEmpty()) {
+            return false
+        }
+        val next = tasks.removeAt(0)
+        next.task.invoke()
+        return true
+    }
+
+    fun shutdown() {
+        tasks.forEach { it.handle.cancel(false) }
+        tasks.clear()
+        futureExecutor.shutdownNow()
     }
 }
