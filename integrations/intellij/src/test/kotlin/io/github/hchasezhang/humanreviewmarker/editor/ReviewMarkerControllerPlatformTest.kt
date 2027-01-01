@@ -9,9 +9,12 @@ import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.SavingRequestor
 import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.newvfs.RefreshQueue
+import com.intellij.openapi.vfs.newvfs.events.VFileContentChangeEvent
+import com.intellij.openapi.vfs.newvfs.events.VFileDeleteEvent
 import com.intellij.openapi.vfs.newvfs.events.VFileEvent
 import com.intellij.openapi.vfs.newvfs.events.VFilePropertyChangeEvent
 import com.intellij.testFramework.PlatformTestUtil
@@ -25,6 +28,7 @@ import io.github.hchasezhang.humanreviewmarker.core.hashMarkedLines
 import io.github.hchasezhang.humanreviewmarker.core.parseMarksFile
 import io.github.hchasezhang.humanreviewmarker.core.serializeMarksFile
 import io.github.hchasezhang.humanreviewmarker.core.splitSourceTextLines
+import io.github.hchasezhang.humanreviewmarker.core.validateMarksAgainstLines
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -551,6 +555,106 @@ class ReviewMarkerControllerPlatformTest : BasePlatformTestCase() {
         waitFor { controller.draftMarksForTest(file)?.isEmpty() == true }
         assertEquals(1, readMarksFile().files["src/dirty-clear.ts"]?.marks?.size)
         waitFor { renderedGutterLines(editor).isEmpty() }
+    }
+
+    fun testBurstEditsInOneWriteActionCoalesceRenderPassesAndMatchDraftHashes() {
+        val sourceText = "alpha\nbeta\ngamma\n"
+        writeSourceFile("src/burst-render.ts", sourceText)
+        writeMarksFile(
+            mapOf(
+                "src/burst-render.ts" to FileMarks(
+                    listOf(
+                        createMark("m-alpha", 0, 0, splitSourceTextLines(sourceText)),
+                        createMark("m-gamma", 2, 2, splitSourceTextLines(sourceText)),
+                    ),
+                ),
+            ),
+        )
+        val file = refreshLocalPath(rootDirectory.resolve("src/burst-render.ts"))
+        val controller = ReviewMarkerController.getInstance(project)
+        myFixture.openFileInEditor(file)
+        val editor = myFixture.editor
+        val document = editor.document
+        waitForDocumentState(controller, file, DocumentState.CLEAN)
+        waitFor { renderedGutterLines(editor) == listOf(0, 2) }
+
+        val renderPassesBefore = controller.renderExecutionCountForTest()
+        runDocumentEdit {
+            repeat(20) {
+                document.insertString(0, "row\n")
+            }
+        }
+
+        waitFor { renderedGutterLines(editor) == listOf(20, 22) }
+        val passesDuringBurst = controller.renderExecutionCountForTest() - renderPassesBefore
+        assertTrue("Expected coalesced render passes, got $passesDuringBurst", passesDuringBurst <= 4)
+
+        val draftMarks = controller.draftMarksForTest(file).orEmpty()
+        assertEquals(2, draftMarks.size)
+        assertEquals(listOf(20, 22), draftMarks.map { it.startLine })
+        val currentLines = splitSourceTextLines(document.text)
+        assertEquals(draftMarks, validateMarksAgainstLines(draftMarks, currentLines))
+        assertEquals(
+            draftMarks.map { hashMarkedLines(currentLines, it.startLine, it.endLine) },
+            draftMarks.map { it.textHash },
+        )
+    }
+
+    fun testCoalescedRenderFiltersPersistedMarksByCurrentBufferHash() {
+        val sourceText = "actual alpha\nbeta\n"
+        writeSourceFile("src/hash-guard.ts", sourceText)
+        val mismatchedHash = hashMarkedLines(listOf("stale alpha"), 0, 0)
+        val staleMark = createMark("stale", 0, 0, listOf("stale alpha")).copy(textHash = mismatchedHash)
+        writeMarksFile(
+            mapOf(
+                "src/hash-guard.ts" to FileMarks(
+                    listOf(staleMark, createMark("valid", 1, 1, splitSourceTextLines(sourceText))),
+                ),
+            ),
+        )
+        val file = refreshLocalPath(rootDirectory.resolve("src/hash-guard.ts"))
+        val controller = ReviewMarkerController.getInstance(project)
+        myFixture.openFileInEditor(file)
+        val editor = myFixture.editor
+
+        waitFor {
+            controller.isRootLoadedForTest(file) &&
+                controller.persistedMarksForTest(file).size == 2 &&
+                renderedGutterLines(editor) == listOf(1)
+        }
+        pumpEventsFor(150)
+        assertEquals(listOf(1), renderedGutterLines(editor))
+    }
+
+    fun testBulkVfsFilterDropsUnrelatedPathsAndCoalescesContentChanges() {
+        writeSourceFile("src/vfs-bulk.ts", "alpha\n")
+        val insideFile = refreshLocalPath(rootDirectory.resolve("src/vfs-bulk.ts"))
+        writeMarksFile(emptyMap())
+        val storageFile = refreshLocalPath(rootDirectory.resolve(".human-review-marker/marks.json"))
+        val outsidePath = Files.createTempFile("hrm-vfs-outside-", ".ts")
+        try {
+            val outsideFile = refreshLocalPath(outsidePath)
+            assertNull(IntelliJWorkspaceResolver(project).resolvePath(outsideFile.path))
+
+            val nonSaveFirst = VFileContentChangeEvent(Any(), insideFile, 1L, 1L)
+            val saveRequestor = object : SavingRequestor {}
+            val saveEvent = VFileContentChangeEvent(saveRequestor, insideFile, 2L, 2L)
+            val nonSaveLast = VFileContentChangeEvent(Any(), insideFile, 3L, 3L)
+            val outsideEvent = VFileContentChangeEvent(Any(), outsideFile, 1L, 1L)
+            val nonRenameProperty = VFilePropertyChangeEvent(Any(), insideFile, "writable", false, true)
+            val storageDeleteEvent = VFileDeleteEvent(Any(), storageFile)
+
+            val filtered = ReviewMarkerController.getInstance(project).filterAndCoalesceBulkVfsEvents(
+                listOf(nonSaveFirst, outsideEvent, saveEvent, nonRenameProperty, nonSaveLast, storageDeleteEvent),
+            )
+
+            assertEquals(3, filtered.size)
+            assertSame(saveEvent, filtered[0])
+            assertSame(nonSaveLast, filtered[1])
+            assertSame(storageDeleteEvent, filtered[2])
+        } finally {
+            Files.deleteIfExists(outsidePath)
+        }
     }
 
     private fun waitForDocumentState(

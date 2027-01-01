@@ -15,6 +15,9 @@ import com.intellij.openapi.editor.event.EditorFactoryListener
 import com.intellij.openapi.editor.markup.RangeHighlighter
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileDocumentManagerListener
+import com.intellij.openapi.roots.ModuleRootEvent
+import com.intellij.openapi.roots.ModuleRootListener
+import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.util.Computable
 import com.intellij.openapi.vfs.LocalFileSystem
@@ -110,7 +113,16 @@ class ReviewMarkerController @JvmOverloads constructor(
     private val workspaceSweepInFlight = AtomicBoolean(false)
     private val workspaceSweepCompletedCount = AtomicLong(0)
     private val reconcileAppliedCount = AtomicLong(0)
+    private val renderExecutionCount = AtomicLong(0)
     private val disposed = AtomicBoolean(false)
+
+    // Render coalescing state below is accessed only on the EDT.
+    private var renderFlushScheduled = false
+    private var renderAllEditorsPending = false
+    private val pendingRenderDocuments = Collections.newSetFromMap(IdentityHashMap<Document, Boolean>())
+
+    @Volatile
+    private var cachedContentRootPrefixes: List<String>? = null
 
     init {
         store.onBackgroundCacheUpdated = {
@@ -167,6 +179,10 @@ class ReviewMarkerController @JvmOverloads constructor(
         savingDocuments.clear()
         savingTimeoutTasks.clear()
         documentKeys.clear()
+        pendingRenderDocuments.clear()
+        renderAllEditorsPending = false
+        renderFlushScheduled = false
+        cachedContentRootPrefixes = null
     }
 
     private fun registerEventListeners() {
@@ -229,6 +245,14 @@ class ReviewMarkerController @JvmOverloads constructor(
                 }
             },
         )
+        project.messageBus.connect(this).subscribe(
+            ModuleRootListener.TOPIC,
+            object : ModuleRootListener {
+                override fun rootsChanged(event: ModuleRootEvent) {
+                    cachedContentRootPrefixes = null
+                }
+            },
+        )
         application.messageBus.connect(this).subscribe(
             VirtualFileManager.VFS_CHANGES,
             object : BulkFileListener {
@@ -236,7 +260,11 @@ class ReviewMarkerController @JvmOverloads constructor(
                     if (disposed.get() || events.isEmpty()) {
                         return
                     }
-                    for (event in events) {
+                    val filteredEvents = filterAndCoalesceBulkVfsEvents(events)
+                    if (filteredEvents.isEmpty()) {
+                        return
+                    }
+                    for (event in filteredEvents) {
                         dispatchVfsEvent(event)
                     }
                 }
@@ -461,13 +489,23 @@ class ReviewMarkerController @JvmOverloads constructor(
             reconcileRequested.add(key)
             return
         }
-        val bufferText = runWithReadAccess { document.text }
         val modificationStamp = runWithReadAccess { document.modificationStamp }
         val isUnsaved = isDocumentUnsavedNow(document)
         val hasDraft = session.draftFor(key) != null
         val pendingSnapshot = session.pendingCommitFor(key)
         val sessionEpoch = session.epochFor(key)
         application.executeOnPooledThread {
+            // Read full buffer text on a pooled thread inside a read action instead
+            // of copying the whole document String on the EDT for every keystroke.
+            val bufferText = try {
+                runWithReadAccess { document.text }
+            } catch (_: Exception) {
+                null
+            }
+            if (bufferText == null || disposed.get() || project.isDisposed) {
+                application.invokeLater { finishReconcile(key, document) }
+                return@executeOnPooledThread
+            }
             val sourceText = if (disposed.get() || project.isDisposed) {
                 null
             } else {
@@ -518,7 +556,8 @@ class ReviewMarkerController @JvmOverloads constructor(
                         resolver.resolve(file)?.let { fileKeyOf(it) == key } == true
                 }
                 val snapshotUnchanged = runWithReadAccess {
-                    document.modificationStamp == modificationStamp && document.text == bufferText
+                    document.modificationStamp == modificationStamp &&
+                        document.immutableCharSequence.contentEquals(bufferText)
                 }
                 if (
                     !locationUnchanged ||
@@ -658,28 +697,60 @@ class ReviewMarkerController @JvmOverloads constructor(
         if (disposed.get() || project.isDisposed) {
             return
         }
-        for (editor in EditorFactory.getInstance().allEditors) {
-            if (editor.project == project && editor.document === document) {
-                renderEditor(editor)
-            }
+        val application = ApplicationManager.getApplication()
+        if (!application.isDispatchThread) {
+            application.invokeLater { renderEditorsForDocument(document) }
+            return
         }
+        pendingRenderDocuments.add(document)
+        scheduleRenderFlush()
     }
 
     private fun refreshAllEditors() {
         if (disposed.get() || project.isDisposed) {
             return
         }
+        val application = ApplicationManager.getApplication()
+        if (!application.isDispatchThread) {
+            application.invokeLater { refreshAllEditors() }
+            return
+        }
+        renderAllEditorsPending = true
+        scheduleRenderFlush()
+    }
+
+    private fun scheduleRenderFlush() {
+        if (renderFlushScheduled) {
+            return
+        }
+        renderFlushScheduled = true
+        ApplicationManager.getApplication().invokeLater { flushScheduledRenders() }
+    }
+
+    private fun flushScheduledRenders() {
+        renderFlushScheduled = false
+        val renderAll = renderAllEditorsPending
+        val documentsToRender = if (renderAll) emptySet() else HashSet(pendingRenderDocuments)
+        pendingRenderDocuments.clear()
+        renderAllEditorsPending = false
+        if (disposed.get() || project.isDisposed) {
+            return
+        }
         for (editor in EditorFactory.getInstance().allEditors) {
-            if (editor.project == project) {
+            if (editor.project != project || editor.isDisposed) {
+                continue
+            }
+            if (renderAll || editor.document in documentsToRender) {
                 renderEditor(editor)
             }
         }
     }
 
     private fun renderEditor(editor: Editor) {
-        if (disposed.get()) {
+        if (disposed.get() || editor.isDisposed) {
             return
         }
+        renderExecutionCount.incrementAndGet()
         if (editor.isViewer || editor.project != project) {
             clearEditorHighlighters(editor)
             return
@@ -810,6 +881,98 @@ class ReviewMarkerController @JvmOverloads constructor(
     // endregion
 
     // region Multi-IDE sync and external cleanup
+
+    /**
+     * Cheap pre-filter and coalescing for VFS batches before posting per-path work
+     * to the EDT. Drops non-rename property changes, paths outside all content
+     * roots (unless under a `.human-review-marker` storage directory), and
+     * repeated non-save content changes for the same file in one batch.
+     */
+    internal fun filterAndCoalesceBulkVfsEvents(events: List<VFileEvent>): List<VFileEvent> {
+        val relevant = events.filter { event ->
+            when (event) {
+                is VFilePropertyChangeEvent -> event.isRename && (
+                    isPotentiallyRelevantVfsPath(event.oldPath) ||
+                        isPotentiallyRelevantVfsPath(event.newPath) ||
+                        isPotentiallyRelevantVfsPath(event.path)
+                    )
+                is VFileMoveEvent ->
+                    isPotentiallyRelevantVfsPath(event.oldPath) ||
+                        isPotentiallyRelevantVfsPath(event.newPath)
+                else -> isPotentiallyRelevantVfsPath(event.path)
+            }
+        }
+        if (relevant.size < 2) {
+            return relevant
+        }
+        val keepIndex = BooleanArray(relevant.size) { true }
+        val seenContentPaths = HashSet<String>()
+        var droppedCount = 0
+        for (index in relevant.indices.reversed()) {
+            val event = relevant[index]
+            if (event is VFileContentChangeEvent && !event.isFromSave && !seenContentPaths.add(event.path)) {
+                keepIndex[index] = false
+                droppedCount += 1
+            }
+        }
+        return if (droppedCount == 0) {
+            relevant
+        } else {
+            relevant.filterIndexed { index, _ -> keepIndex[index] }
+        }
+    }
+
+    private fun isPotentiallyRelevantVfsPath(rawPath: String): Boolean {
+        val normalizedPath = if ('\\' in rawPath) {
+            normalizeAbsolutePathForMatching(rawPath)
+        } else {
+            rawPath
+        }
+        if (hasStorageDirectorySegment(normalizedPath)) {
+            return true
+        }
+        for (prefix in currentContentRootPrefixes()) {
+            if (normalizedPath.length < prefix.length) {
+                continue
+            }
+            val ignoreCase = prefix.startsWith("//") || (prefix.length >= 2 && prefix[1] == ':')
+            if (normalizedPath.regionMatches(0, prefix, 0, prefix.length, ignoreCase)) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun hasStorageDirectorySegment(normalizedPath: String): Boolean {
+        val directorySegment = "/$MARKS_DIRECTORY"
+        if (normalizedPath.startsWith("$MARKS_DIRECTORY/") || normalizedPath == MARKS_DIRECTORY) {
+            return true
+        }
+        var searchFrom = 0
+        while (true) {
+            val index = normalizedPath.indexOf(directorySegment, searchFrom)
+            if (index < 0) {
+                return false
+            }
+            val endIndex = index + directorySegment.length
+            if (endIndex == normalizedPath.length || normalizedPath[endIndex] == '/') {
+                return true
+            }
+            searchFrom = index + 1
+        }
+    }
+
+    private fun currentContentRootPrefixes(): List<String> {
+        cachedContentRootPrefixes?.let { return it }
+        val computed = runWithReadAccess {
+            ProjectRootManager.getInstance(project).contentRoots
+                .filter { it.isValid && it.isDirectory }
+                .map { root -> normalizeAbsolutePathForMatching(root.path) }
+                .map { normalized -> if (normalized.endsWith('/')) normalized else "$normalized/" }
+        }
+        cachedContentRootPrefixes = computed
+        return computed
+    }
 
     private fun dispatchVfsEvent(event: VFileEvent) {
         when (event) {
@@ -2440,6 +2603,8 @@ class ReviewMarkerController @JvmOverloads constructor(
     internal fun stateForKeyForTest(key: String): DocumentState? = session.stateFor(key)
 
     internal fun isReconcileIdleForTest(): Boolean = reconcileInFlight.isEmpty()
+
+    internal fun renderExecutionCountForTest(): Long = renderExecutionCount.get()
 
     internal fun dispatchVfsEventForTest(event: VFileEvent) {
         dispatchVfsEvent(event)
