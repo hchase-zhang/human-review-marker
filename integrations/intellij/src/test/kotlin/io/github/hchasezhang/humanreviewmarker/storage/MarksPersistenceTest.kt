@@ -440,6 +440,76 @@ class MarksPersistenceTest {
     }
 
     @Test
+    fun `sharing keyword in file path alone does not trigger rename retries`() {
+        var renameAttempts = 0
+        val failingAdapter = object : MarksStorageAdapter by LocalMarksStorageAdapter() {
+            override fun rename(sourcePath: Path, targetPath: Path) {
+                renameAttempts += 1
+                throw FileSystemException("D:/locked-sharing-dir/marks.json", null, "Invalid argument")
+            }
+        }
+        val persistence = createPersistence(adapter = failingAdapter)
+
+        val status = persistence.runTransaction { current ->
+            current.copy(files = current.files + ("src/a.ts" to FileMarks(listOf(createMark("m1")))))
+        }
+
+        assertEquals(MarksTransactionStatus.FAILED, status)
+        assertEquals(1, renameAttempts)
+    }
+
+    @Test
+    fun `external reload recovering with unchanged content still notifies recovery and cancels stale retry`() {
+        val manualScheduler = ManualMarksRetryScheduler()
+        val callbacks = CopyOnWriteArrayList<Pair<Boolean, Boolean>>()
+        val failReads = AtomicBoolean(false)
+        val localAdapter = LocalMarksStorageAdapter()
+        val adapter = object : MarksStorageAdapter by localAdapter {
+            override fun readText(filePath: Path): String? {
+                if (failReads.get()) {
+                    throw AccessDeniedException(filePath.toString())
+                }
+                return localAdapter.readText(filePath)
+            }
+        }
+        try {
+            val persistence = createPersistence(
+                adapter = adapter,
+                retryScheduler = manualScheduler,
+                retryDelayMilliseconds = 50L,
+                onRetryCacheUpdated = { changed, recovered ->
+                    callbacks.add(changed to recovered)
+                },
+            )
+            Files.createDirectories(marksDirectoryPath())
+            Files.writeString(
+                marksFilePath(),
+                serializeMarksFile(MarksFile(files = mapOf("src/a.ts" to FileMarks(listOf(createMark("m1")))))),
+                StandardCharsets.UTF_8,
+            )
+            persistence.load()
+            assertEquals(listOf("m1"), persistence.getMarksForFile("src/a.ts").map { it.id })
+
+            // Only reads fail temporarily (for example a file lock); content itself never changes.
+            failReads.set(true)
+            assertFalse(persistence.reloadIfExternallyChanged())
+            assertEquals(1, manualScheduler.pendingCount())
+            assertTrue(callbacks.isEmpty())
+
+            failReads.set(false)
+            assertFalse(persistence.reloadIfExternallyChanged())
+            assertEquals(listOf(false to true), callbacks.toList())
+
+            // The previously scheduled timer was cancelled and must not fire again.
+            assertTrue(manualScheduler.runNext())
+            assertEquals(listOf(false to true), callbacks.toList())
+            assertEquals(0, manualScheduler.pendingCount())
+        } finally {
+            manualScheduler.shutdown()
+        }
+    }
+
+    @Test
     fun `dispose returns without waiting for a blocked write transaction`() {
         val writeEntered = CountDownLatch(1)
         val releaseWrite = CountDownLatch(1)

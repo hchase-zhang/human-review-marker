@@ -6,24 +6,31 @@ import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.DumbAwareAction
+import com.intellij.openapi.project.Project
+import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VfsUtilCore
 import com.intellij.openapi.vfs.VirtualFile
-import io.github.hchasezhang.humanreviewmarker.core.MARKS_DIRECTORY
 import io.github.hchasezhang.humanreviewmarker.core.MarkState
+import io.github.hchasezhang.humanreviewmarker.core.isMarksStoragePath
 
 /**
- * Returns whether [file] is a valid local non-directory file outside the
- * plugin's `.human-review-marker` storage directory. Content-root membership
- * is checked by the controller when a command executes.
+ * Returns whether [file] is a local source file inside one of the project's content
+ * roots and outside the root-level `.human-review-marker` storage directory.
  */
-internal fun isMarkableSourceFile(file: VirtualFile?): Boolean {
-    if (file == null || !file.isValid || file.isDirectory) {
+internal fun isMarkableSourceFile(file: VirtualFile?, project: Project?): Boolean {
+    if (file == null || project == null || !file.isValid || file.isDirectory) {
         return false
     }
     if (file.fileSystem !is LocalFileSystem) {
         return false
     }
-    return !file.path.contains("/$MARKS_DIRECTORY/")
+    val owningRoot = ProjectRootManager.getInstance(project).contentRoots
+        .filter { root -> root.isValid && root.isDirectory && VfsUtilCore.isAncestor(root, file, false) }
+        .minByOrNull { root -> root.path.length }
+        ?: return false
+    val relativePath = VfsUtilCore.getRelativePath(file, owningRoot, '/') ?: return false
+    return !isMarksStoragePath(relativePath)
 }
 
 private fun resolveActionFile(editor: Editor, event: AnActionEvent): VirtualFile? {
@@ -41,7 +48,7 @@ abstract class SelectionMarkAction : DumbAwareAction() {
             editor != null &&
                 !editor.isViewer &&
                 !editor.isDisposed &&
-                isMarkableSourceFile(file) &&
+                isMarkableSourceFile(file, event.project) &&
                 editor.selectionModel.hasSelection()
     }
 
@@ -85,7 +92,7 @@ class ClearAllMarksInFileAction : DumbAwareAction() {
             editor != null &&
                 !editor.isViewer &&
                 !editor.isDisposed &&
-                isMarkableSourceFile(file)
+                isMarkableSourceFile(file, event.project)
     }
 
     override fun actionPerformed(event: AnActionEvent) {

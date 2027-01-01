@@ -689,7 +689,7 @@ class ReviewMarkerControllerPlatformTest : BasePlatformTestCase() {
 
         val nonLocalVirtualFile = LightVirtualFile("scratch.ts", "scratch content")
         assertTrue(allActions.none { action -> actionPresentationEnabled(action, editor, nonLocalVirtualFile) })
-        assertFalse(isMarkableSourceFile(null))
+        assertFalse(isMarkableSourceFile(null, project))
 
         writeMarksFile(emptyMap())
         val storageFile = refreshLocalPath(rootDirectory.resolve(".human-review-marker/marks.json"))
@@ -697,6 +697,32 @@ class ReviewMarkerControllerPlatformTest : BasePlatformTestCase() {
         val rootDirectoryFile = refreshLocalPath(rootDirectory)
         assertTrue(allActions.none { action -> actionPresentationEnabled(action, editor, rootDirectoryFile) })
         assertTrue(allActions.none { action -> actionPresentationEnabled(action, null, localFile) })
+
+        // Only the root-level .human-review-marker directory is storage; nested directories
+        // with the same name contain ordinary source files.
+        writeSourceFile("src/.human-review-marker/notes.ts", "val x = 1\n")
+        val nestedStorageNamedSource = refreshLocalPath(rootDirectory.resolve("src/.human-review-marker/notes.ts"))
+        assertTrue(isMarkableSourceFile(nestedStorageNamedSource, project))
+        assertTrue(actionPresentationEnabled(clearAll, editor, nestedStorageNamedSource))
+
+        val nestedSubDir = rootDirectory.resolve(".human-review-marker/sub")
+        Files.createDirectories(nestedSubDir)
+        Files.writeString(nestedSubDir.resolve("extra.json"), "{}")
+        val storageSubFile = refreshLocalPath(nestedSubDir.resolve("extra.json"))
+        assertFalse(isMarkableSourceFile(storageSubFile, project))
+        assertFalse(actionPresentationEnabled(clearAll, editor, storageSubFile))
+
+        val outsideDirectory = Files.createTempDirectory("hrm-outside-action")
+        try {
+            val outsidePath = outsideDirectory.resolve("outside.ts")
+            Files.writeString(outsidePath, "outside\n")
+            val outsideFile = refreshLocalPath(outsidePath)
+            assertFalse(isMarkableSourceFile(outsideFile, project))
+            assertTrue(allActions.none { action -> actionPresentationEnabled(action, editor, outsideFile) })
+        } finally {
+            runCatching { Files.deleteIfExists(outsideDirectory.resolve("outside.ts")) }
+            runCatching { Files.deleteIfExists(outsideDirectory) }
+        }
     }
 
     private fun actionPresentationEnabled(

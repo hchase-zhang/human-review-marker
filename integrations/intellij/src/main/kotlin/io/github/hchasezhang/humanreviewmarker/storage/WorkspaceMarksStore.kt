@@ -52,9 +52,9 @@ open class WorkspaceMarksStore(
     private var disposed = false
 
     /**
-     * Invoked on a background retry thread after a delayed read recovers from a
-     * failure or changes the cached marks. Never called while holding `stateLock`
-     * or `storeLock`; listeners should post UI work to the UI thread.
+     * Invoked on a background thread after a read recovers from a read failure or
+     * changes the cached marks (via delayed retry or external reload). Never called
+     * while holding `stateLock` or `storeLock`; listeners should post UI work to the UI thread.
      */
     @Volatile
     var onBackgroundCacheUpdated: (rootDirectory: Path) -> Unit = {}

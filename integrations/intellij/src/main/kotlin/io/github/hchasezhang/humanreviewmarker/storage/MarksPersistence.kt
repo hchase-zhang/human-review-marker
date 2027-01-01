@@ -76,20 +76,29 @@ class MarksPersistence(
      * cached marks changed.
      */
     fun reloadIfExternallyChanged(): Boolean {
-        return stateLock.withLock {
+        var recoveredFromFailure = false
+        val changed = stateLock.withLock {
             if (disposed) {
                 return@withLock false
             }
             val latest = readDiskFile() ?: return@withLock false
+            recoveredFromFailure = hadReadFailure
             hadReadFailure = false
             clearRetryTimer()
             val content = serializeMarksFile(latest)
             if (content == serializeMarksFile(data)) {
-                return@withLock false
+                false
+            } else {
+                data = latest
+                true
             }
-            data = latest
-            true
         }
+        // A file that only failed to be read (for example briefly locked) can recover with
+        // identical content; notify listeners so pending commit retries are still accelerated.
+        if (recoveredFromFailure && !disposed) {
+            onRetryCacheUpdated(changed, true)
+        }
+        return changed
     }
 
     fun getMarksForFile(relativePath: String): List<Mark> {
@@ -267,8 +276,10 @@ class MarksPersistence(
         if (error is AccessDeniedException) {
             return true
         }
-        val detail = "${error.reason.orEmpty()} ${error.message.orEmpty()}".lowercase()
-        return SHARING_VIOLATION_MARKERS.any { marker -> detail.contains(marker) }
+        // Match only `reason`, not `message`, which includes the file path and can contain
+        // words like "locked" or "sharing" from directory names.
+        val reason = error.reason.orEmpty().lowercase()
+        return SHARING_VIOLATION_MARKERS.any { marker -> reason.contains(marker) }
     }
 
     /** Caller must hold `stateLock`; `retryLock` may be acquired inside it. */
