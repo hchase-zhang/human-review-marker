@@ -132,15 +132,6 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         runOnEdt { executeEditorCommand(editor, MarkCommand.ClearAll) }
     }
 
-    fun clearMarkBlock(editor: Editor, mark: Mark) {
-        runOnEdt {
-            executeEditorCommand(
-                editor,
-                MarkCommand.ClearBlock(LineRange(mark.startLine, mark.endLine)),
-            )
-        }
-    }
-
     override fun dispose() {
         if (!disposed.compareAndSet(false, true)) {
             return
@@ -638,10 +629,7 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         clearEditorHighlighters(editor)
         val created = mutableListOf<RangeHighlighter>()
         for (mark in validMarks) {
-            val highlighters = MarkDecorations.createHighlighters(editor, mark) {
-                clearMarkBlock(editor, mark)
-            }
-            created.addAll(highlighters)
+            created.addAll(MarkDecorations.createHighlighters(editor, mark))
         }
         editorStates[editor] = EditorRenderState(validMarks, created)
     }
@@ -1290,10 +1278,6 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         data object ClearAll : MarkCommand {
             override val requiresSelection: Boolean get() = false
         }
-
-        data class ClearBlock(val range: LineRange) : MarkCommand {
-            override val requiresSelection: Boolean get() = false
-        }
     }
 
     private fun executeEditorCommand(editor: Editor, command: MarkCommand) {
@@ -1302,7 +1286,6 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         }
         val context = captureEditorContext(editor, requireSelection = command.requiresSelection) ?: return
         val commandRange = when (command) {
-            is MarkCommand.ClearBlock -> command.range
             MarkCommand.ClearAll -> null
             else -> context.range ?: return
         }
@@ -1345,7 +1328,7 @@ class ReviewMarkerController(private val project: Project) : Disposable {
                         )
                     }
                 }
-                MarkCommand.ClearSelection, is MarkCommand.ClearBlock -> {
+                MarkCommand.ClearSelection -> {
                     val range = commandRange
                     if (range == null) {
                         currentMarks
@@ -1396,7 +1379,7 @@ class ReviewMarkerController(private val project: Project) : Disposable {
                     MarkOperationContext(currentTimestamp(), newId),
                 )
             }
-            MarkCommand.ClearSelection, is MarkCommand.ClearBlock -> {
+            MarkCommand.ClearSelection -> {
                 val targetRange = range ?: return
                 session.applyClearCommand(
                     key,
@@ -1481,7 +1464,6 @@ class ReviewMarkerController(private val project: Project) : Disposable {
                     return@invokeLater
                 }
                 val effectiveRange = when (command) {
-                    is MarkCommand.ClearBlock -> command.range
                     MarkCommand.ClearAll -> null
                     else -> freshContext.range ?: return@invokeLater
                 }

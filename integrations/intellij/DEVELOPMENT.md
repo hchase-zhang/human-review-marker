@@ -47,7 +47,6 @@ Human Review Marker has no stale or "needs review" state. Every mark stores a SH
 - Returning to the saved content (undo/redo, revert, external reload) or closing the editor without saving discards the draft.
 - Clean or unopened files follow external `marks.json` changes. When a source file is edited, deleted, or renamed outside the IDE, stale or orphaned marks are cleaned up.
 - Renaming a file inside the IDE migrates its marks together with any unsaved draft; deleting it removes them. An external rename removes the old path entries instead of moving them.
-- Clicking a mark's gutter icon clears that mark block.
 
 Further reading:
 
@@ -102,7 +101,7 @@ If `marks.json` is corrupt or cannot be written, details are logged to the IDE l
 
 Included:
 
-- Mark selected line ranges as Reviewed or Question; clear marks in the selection, a mark block via its gutter icon, or the whole file.
+- Mark selected line ranges as Reviewed or Question; clear marks in the selection or the whole file.
 - Whole-line background highlights and gutter icons with light and dark palettes.
 - Local persistence in `.human-review-marker/marks.json`, clean/dirty handling with save commit and background retry, multi-IDE sync, and cleanup after external source changes, deletions, and renames (IDE renames migrate marks; IDE deletes remove them).
 

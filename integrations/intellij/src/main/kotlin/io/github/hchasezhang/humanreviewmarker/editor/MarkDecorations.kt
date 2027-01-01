@@ -1,8 +1,5 @@
 package io.github.hchasezhang.humanreviewmarker.editor
 
-import com.intellij.openapi.actionSystem.ActionUpdateThread
-import com.intellij.openapi.actionSystem.AnAction
-import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.markup.GutterIconRenderer
 import com.intellij.openapi.editor.markup.HighlighterLayer
@@ -24,7 +21,7 @@ object MarkDecorations {
     private val REVIEWED_ICON: Icon = IconLoader.getIcon("/icons/check.svg", MarkDecorations::class.java)
     private val QUESTION_ICON: Icon = IconLoader.getIcon("/icons/question.svg", MarkDecorations::class.java)
 
-    fun createHighlighters(editor: Editor, mark: Mark, onClearBlock: () -> Unit): List<RangeHighlighter> {
+    fun createHighlighters(editor: Editor, mark: Mark): List<RangeHighlighter> {
         val document = editor.document
         if (document.lineCount == 0) {
             return emptyList()
@@ -39,37 +36,20 @@ object MarkDecorations {
                 HighlighterLayer.ADDITIONAL_SYNTAX,
                 attributes,
             )
-            highlighter.gutterIconRenderer = MarkGutterIconRenderer(mark, onClearBlock)
+            highlighter.gutterIconRenderer = MarkGutterIconRenderer(mark)
             highlighters.add(highlighter)
         }
         return highlighters
     }
 
-    private class MarkGutterIconRenderer(
-        private val mark: Mark,
-        private val onClearBlock: () -> Unit,
-    ) : GutterIconRenderer() {
-        private val clickAction = object : AnAction() {
-            override fun actionPerformed(event: AnActionEvent) {
-                onClearBlock()
-            }
-
-            override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
-        }
-
+    private class MarkGutterIconRenderer(private val mark: Mark) : GutterIconRenderer() {
         override fun getIcon(): Icon {
             return if (mark.state == MarkState.REVIEWED) REVIEWED_ICON else QUESTION_ICON
         }
 
         override fun getTooltipText(): String {
-            return if (mark.state == MarkState.REVIEWED) {
-                "Reviewed - click to clear this mark"
-            } else {
-                "Question - click to clear this mark"
-            }
+            return if (mark.state == MarkState.REVIEWED) "Reviewed" else "Question"
         }
-
-        override fun getClickAction(): AnAction = clickAction
 
         override fun equals(other: Any?): Boolean {
             return other is MarkGutterIconRenderer && other.mark == mark

@@ -36,9 +36,8 @@ follows you seamlessly.
 
 Marking with the other state replaces the original state; adjacent marks of
 the same state stay independent, and partial clears are cropped or split
-automatically. Clicking a gutter icon clears that mark block. Shortcuts
-require a text selection and can be customized in **Settings** → **Keymap**
-by searching for the action names.
+automatically. Shortcuts require a text selection and can be customized in
+**Settings** → **Keymap** by searching for the action names.
 
 ## Supported IDEs and Roadmap
 
@@ -87,7 +86,7 @@ AI 写代码越来越快，推送前的认真审阅也因此更加重要。Human
 | **Clear Marks in Selection** | `Ctrl+Alt+U`（macOS 为 `Cmd+Alt+U`） | 清除选中行上的标记 |
 | **Clear All Marks in File** | — | 清除当前文件的全部标记 |
 
-用另一种状态标记会覆盖原状态；相邻的同状态标记保持独立，部分清除时会自动裁剪或拆分。点击行号槽图标可清除该标记块。快捷键需在有文本选区时生效，可在 **设置** → **按键映射** 中搜索对应操作名自定义。
+用另一种状态标记会覆盖原状态；相邻的同状态标记保持独立，部分清除时会自动裁剪或拆分。快捷键需在有文本选区时生效，可在 **设置** → **按键映射** 中搜索对应操作名自定义。
 
 ## 支持的 IDE 与规划
 

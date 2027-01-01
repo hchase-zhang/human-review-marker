@@ -510,6 +510,11 @@ class ReviewMarkerControllerPlatformTest : BasePlatformTestCase() {
             } == true
         }
         waitFor { renderedGutterLines(editor) == listOf(1, 2) }
+        assertTrue(
+            editor.markupModel.allHighlighters
+                .filter { it.gutterIconRenderer != null }
+                .all { it.gutterIconRenderer?.clickAction == null },
+        )
 
         selectLines(editor, 2, 2)
         controller.clearSelection(editor)
