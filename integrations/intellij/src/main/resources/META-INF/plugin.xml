@@ -3,30 +3,74 @@
     <name>Human Review Marker</name>
     <vendor url="https://github.com/hchase-zhang">hchase-zhang</vendor>
     <description><![CDATA[
-        <p><b>Human Review Marker</b> shows which lines you have actually read and keeps review progress honest when code changes.</p>
-        <p>Built for reviewing AI-generated code: mark the lines you have personally read and see at a glance what still needs a human review.</p>
+        <p><b>Human Review Marker — Mark the code you've actually read.</b></p>
+        <p>AI writes code faster than ever, making careful review before pushing more important than ever. Human Review Marker helps you walk through the code yourself and mark the lines you've actually read. When the code changes, the affected marks disappear automatically — keeping review progress clear and honest.</p>
+        <p><b>Seamless across IDEs, with real-time sync.</b> Install Human Review Marker in multiple supported IDEs and open the same workspace — review marks sync in real time. Start reviewing in VS Code, then continue on IntelliJ Platform — your review progress follows you seamlessly.</p>
         <ul>
-            <li><b>Two review states:</b> Reviewed (green) and Question (amber), with full-line highlights and gutter icons.</li>
-            <li><b>Honest progress:</b> editing a marked block removes its mark immediately; inserting or deleting lines above or below only shifts the mark.</li>
-            <li><b>Safe unsaved edits:</b> mark changes in unsaved files stay in an in-memory draft and merge into <code>marks.json</code> on save. Reverting or closing without saving discards the draft.</li>
-            <li><b>Real-time cross-IDE sync:</b> shares <code>.human-review-marker/marks.json</code> in each project content root with the VS Code extension, so review progress follows you across IDEs.</li>
-            <li><b>Automatic cleanup:</b> removes stale marks when source files change outside the IDE, migrates marks and drafts on IDE rename, and removes them on IDE delete.</li>
-            <li><b>Local and private:</b> no accounts, no cloud, no telemetry, no network requests.</li>
+            <li><b>Two review states</b>: Reviewed (green) and Question (amber), with whole-line highlights and gutter icons.</li>
+            <li><b>Honest progress</b>: editing a marked line immediately removes its mark; adding or removing lines above or below only shifts it.</li>
+            <li><b>Local and private</b>: no accounts, no cloud, no network requests, no extra setup.</li>
         </ul>
-        <p><b>Usage:</b> open a local file inside a project content root, select one or more lines, and right-click in the editor to choose <i>Mark as Reviewed</i>, <i>Mark as Question</i>, <i>Clear Marks in Selection</i>, or <i>Clear All Marks in File</i> (works without a selection). Default shortcuts on Windows/Linux: <code>Ctrl+Alt+R</code> (Reviewed), <code>Ctrl+Alt+Q</code> (Question), and <code>Ctrl+Alt+U</code> (clear selection); on macOS use <code>Cmd</code> instead of <code>Ctrl</code>. Shortcuts can be customized in <b>Settings</b> → <b>Keymap</b>.</p>
-        <p><b>Compatibility:</b> supports IntelliJ IDEA, PyCharm, GoLand, WebStorm, and other IntelliJ Platform-based IDEs on build 242 (2024.2) or newer. Local files inside project content roots only; UI strings are currently in English.</p>
-        <p><b>Resources:</b> <a href="https://github.com/hchase-zhang/human-review-marker">Source code</a> · <a href="https://github.com/hchase-zhang/human-review-marker/blob/main/docs/guides/user-guide.md">User guide</a> · <a href="https://github.com/hchase-zhang/human-review-marker/issues">Report an issue</a></p>
+        <p><b>Usage</b></p>
+        <ol>
+            <li>Open a local file inside a project content root.</li>
+            <li>Select the line(s) you want to mark.</li>
+            <li>Run a command from the editor right-click menu:</li>
+        </ol>
+        <ul>
+            <li><b>Mark as Reviewed</b> — <code>Ctrl+Alt+R</code> (<code>Cmd+Alt+R</code> on macOS) — Marks the selected lines as Reviewed</li>
+            <li><b>Mark as Question</b> — <code>Ctrl+Alt+Q</code> (<code>Cmd+Alt+Q</code> on macOS) — Marks the selected lines as Question</li>
+            <li><b>Clear Marks in Selection</b> — <code>Ctrl+Alt+U</code> (<code>Cmd+Alt+U</code> on macOS) — Clears marks from the selected lines</li>
+            <li><b>Clear All Marks in File</b> — No default shortcut — Clears all marks in the current file</li>
+        </ul>
+        <p>Marking with the other state replaces the original state; adjacent marks of the same state stay independent, and partial clears are cropped or split automatically. Selection commands require a text selection; <b>Clear All Marks in File</b> works without one. Shortcuts can be customized in <b>Settings</b> → <b>Keymap</b>.</p>
+        <p><b>Supported IDEs and Roadmap</b></p>
+        <p>Install Human Review Marker in supported IDEs and open the same workspace to get seamless interoperability and automatic review-mark sync.</p>
+        <ul>
+            <li><b>VS Code</b> — VS Code, CodeBuddy, Cursor, Trae, VSCodium, Windsurf, etc. — Supported</li>
+            <li><b>IntelliJ Platform</b> — IntelliJ IDEA, PyCharm, GoLand, WebStorm, etc. — Supported</li>
+            <li><b>OpenIDEA</b> — OpenIDEA — Planned</li>
+            <li><b>Winc</b> — Winc — Planned</li>
+        </ul>
+        <p><b>Documentation</b></p>
+        <ul>
+            <li><a href="https://github.com/hchase-zhang/human-review-marker/blob/main/integrations/intellij/DEVELOPMENT.md">Install from source (ZIP), build, development, and technical reference</a></li>
+        </ul>
+        <p><b>简体中文</b></p>
+        <p><b>Human Review Marker — 亲手读过的代码，一眼看出来。</b></p>
+        <p>AI 写代码越来越快，推送前的认真审阅也因此更加重要。Human Review Marker 帮你亲手梳理代码、标出已经读过的行；代码一旦改动，受影响的标记就会自动消失，让审阅进度始终清晰、诚实。</p>
+        <p><b>跨 IDE 无缝衔接，标记实时同步。</b> 在多个支持的 IDE 中安装 Human Review Marker 并打开同一工作区，审阅标记即可实时同步。在 VS Code 审阅到一半，切到 IntelliJ 平台接着看，审阅进度无缝跟随。</p>
+        <ul>
+            <li><b>两种标记状态</b>：Reviewed（已读，绿色）和 Question（有疑问，琥珀色），支持整行高亮和行号槽图标。</li>
+            <li><b>进度诚实可靠</b>：编辑已标记的行会立即移除该处标记；在上方或下方增删行只会让标记随之平移。</li>
+            <li><b>纯本地、重隐私</b>：无需账号、无需云端、无网络请求、零额外配置。</li>
+        </ul>
+        <p><b>使用方法</b></p>
+        <ol>
+            <li>打开项目内容根（content root）内的本地文件。</li>
+            <li>选中要标记的一行或多行。</li>
+            <li>通过编辑器右键菜单执行命令：</li>
+        </ol>
+        <ul>
+            <li><b>Mark as Reviewed</b> — <code>Ctrl+Alt+R</code>（macOS 为 <code>Cmd+Alt+R</code>）— 将选中行标记为 Reviewed（已读）</li>
+            <li><b>Mark as Question</b> — <code>Ctrl+Alt+Q</code>（macOS 为 <code>Cmd+Alt+Q</code>）— 将选中行标记为 Question（有疑问）</li>
+            <li><b>Clear Marks in Selection</b> — <code>Ctrl+Alt+U</code>（macOS 为 <code>Cmd+Alt+U</code>）— 清除选中行上的标记</li>
+            <li><b>Clear All Marks in File</b> — 无默认快捷键 — 清除当前文件的全部标记</li>
+        </ul>
+        <p>用另一种状态标记会覆盖原状态；相邻的同状态标记保持独立，部分清除时会自动裁剪或拆分。选区命令需要文本选区，<b>Clear All Marks in File</b> 无需选区。可在 <b>设置</b> → <b>按键映射</b> 中自定义快捷键。</p>
+        <p><b>支持的 IDE 与规划</b></p>
+        <p>在已支持的 IDE 中安装 Human Review Marker 并打开同一工作区，即可无缝协同、自动同步审阅标记。</p>
+        <ul>
+            <li><b>VS Code</b> — VS Code、CodeBuddy、Cursor、Trae、VSCodium、Windsurf 等 — 已支持</li>
+            <li><b>IntelliJ 平台</b> — IntelliJ IDEA、PyCharm、GoLand、WebStorm 等 — 已支持</li>
+            <li><b>OpenIDEA</b> — OpenIDEA — 已计划支持</li>
+            <li><b>Winc</b> — Winc — 已计划支持</li>
+        </ul>
+        <p><b>文档</b></p>
+        <ul>
+            <li><a href="https://github.com/hchase-zhang/human-review-marker/blob/main/integrations/intellij/DEVELOPMENT.md">源码安装（ZIP）、构建测试与开发参考</a></li>
+        </ul>
     ]]></description>
-    <change-notes><![CDATA[
-        <p>First public release with full editor integration.</p>
-        <ul>
-            <li>Mark selected lines as Reviewed (green) or Question (amber), or clear marks in the selection or the whole file, with full-line highlights and gutter icons.</li>
-            <li>Shared format version 1 storage in content-root-relative <code>.human-review-marker/marks.json</code>, synchronized in real time with the VS Code-family extension.</li>
-            <li>In-memory mark drafts for unsaved files with merge-on-save, background retry with backoff on write failures, and draft discard on revert or close without saving.</li>
-            <li>Automatic mark shifting on surrounding line edits and removal on marked-line edits, plus stale-mark cleanup for external source edits, renames, and deletions.</li>
-            <li>Mark and draft migration for file and directory renames inside the IDE, multi-content-root support, and compatibility with IntelliJ Platform 2024.2+ (build 242+).</li>
-        </ul>
-    ]]></change-notes>
     <depends>com.intellij.modules.platform</depends>
     <idea-version since-build="242"/>
     <actions>
