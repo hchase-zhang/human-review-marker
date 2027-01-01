@@ -44,5 +44,10 @@ Review Marker implementation.
   in the order `id`, `startLine`, `endLine`, `state`, `textHash`, `markedAt`;
   use two-space indentation and a trailing newline. The exact byte sequence is
   part of the contract (see `spec/vectors/schema.json`).
+- **JSON string escaping:** canonical output escapes `"` as `\"`, `\` as `\\`,
+  and control characters U+0000–U+001F using `\b`, `\f`, `\n`, `\r`, `\t` for
+  U+0008, U+000C, U+000A, U+000D, U+0009 and lowercase `\u00xx` for the rest.
+  `/`, U+007F, and all non-ASCII characters are written as-is in UTF-8; this
+  matches JavaScript `JSON.stringify` output for well-formed strings.
 - **Local only:** the `.human-review-marker/` directory is ignored by this
   repository's `.gitignore` and is not synced or uploaded by any plugin.

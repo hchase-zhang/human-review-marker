@@ -252,7 +252,8 @@ vectors evaluate; the normative sources govern if they differ.
   empty file entries are omitted.
 - `serialize-marks-file`: input `{ file }`; returns `{ content }` with the
   canonical serialization defined in `spec/README.md` ("Canonical
-  serialization") and the exact bytes pinned by `schema.json`.
+  serialization" and "JSON string escaping") and the exact bytes pinned by
+  `schema.json`.
 
 ## Running the vectors
 

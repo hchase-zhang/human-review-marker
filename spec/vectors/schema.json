@@ -290,6 +290,32 @@
       "expected": {
         "content": "{\n  \"version\": 1,\n  \"files\": {}\n}\n"
       }
+    },
+    {
+      "name": "escapes quotes, backslashes, and control characters and keeps non-ASCII text and solidus unescaped",
+      "operation": "serialize-marks-file",
+      "input": {
+        "file": {
+          "version": 1,
+          "files": {
+            "src/中文/😀.ts": {
+              "marks": [
+                {
+                  "id": "id-中文-\"引号\"-\\-/-😀-\t-\n-\u0001-",
+                  "startLine": 0,
+                  "endLine": 0,
+                  "state": "reviewed",
+                  "textHash": "sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+                  "markedAt": "2026-10-24T10:00:00Z"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expected": {
+        "content": "{\n  \"version\": 1,\n  \"files\": {\n    \"src/中文/😀.ts\": {\n      \"marks\": [\n        {\n          \"id\": \"id-中文-\\\"引号\\\"-\\\\-/-😀-\\t-\\n-\\u0001-\",\n          \"startLine\": 0,\n          \"endLine\": 0,\n          \"state\": \"reviewed\",\n          \"textHash\": \"sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb\",\n          \"markedAt\": \"2026-10-24T10:00:00Z\"\n        }\n      ]\n    }\n  }\n}\n"
+      }
     }
   ]
 }
