@@ -3,12 +3,18 @@ package io.github.hchasezhang.humanreviewmarker.editor
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.command.CommandProcessor
 import com.intellij.openapi.editor.Document
+import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.module.ModuleManager
 import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.openapi.vfs.LocalFileSystem
+import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.VirtualFile
+import com.intellij.openapi.vfs.newvfs.RefreshQueue
+import com.intellij.openapi.vfs.newvfs.events.VFileEvent
+import com.intellij.openapi.vfs.newvfs.events.VFilePropertyChangeEvent
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import io.github.hchasezhang.humanreviewmarker.core.DocumentState
@@ -227,6 +233,265 @@ class ReviewMarkerControllerPlatformTest : BasePlatformTestCase() {
         )
     }
 
+    fun testExternalMarksFileChangesReloadCleanDisplayAndKeepDirtyDraft() {
+        writeSourceFile("src/sync.ts", "alpha\nbeta\n")
+        val file = refreshLocalPath(rootDirectory.resolve("src/sync.ts"))
+        val controller = ReviewMarkerController.getInstance(project)
+        awaitInitialWorkspaceSweep(controller)
+        myFixture.openFileInEditor(file)
+        val editor = myFixture.editor
+        val document = editor.document
+        waitForDocumentState(controller, file, DocumentState.CLEAN)
+
+        val sourceLines = splitSourceTextLines("alpha\nbeta\n")
+        writeMarksFileThroughVfs(
+            mapOf("src/sync.ts" to FileMarks(listOf(createMark("mark-a", 0, 0, sourceLines)))),
+        )
+        waitFor { controller.persistedMarksForTest(file).map { it.id } == listOf("mark-a") }
+        waitFor { renderedMarkCount(editor) == 1 }
+
+        writeMarksFileThroughVfs(
+            mapOf(
+                "src/sync.ts" to FileMarks(
+                    listOf(createMark("mark-b", 1, 1, sourceLines, MarkState.QUESTION)),
+                ),
+            ),
+        )
+        waitFor { controller.persistedMarksForTest(file).map { it.id } == listOf("mark-b") }
+        waitFor { renderedMarkCount(editor) == 1 }
+
+        runDocumentEdit { document.insertString(0, "intro\n") }
+        waitFor {
+            controller.hasDraftForTest(file) && controller.documentStateForTest(file) == DocumentState.DIRTY
+        }
+        val draftBeforeExternalChange = controller.draftMarksForTest(file)
+        assertNotNull(draftBeforeExternalChange)
+
+        writeMarksFileThroughVfs(
+            mapOf(
+                "src/sync.ts" to FileMarks(
+                    listOf(createMark("mark-c", 0, 1, sourceLines, MarkState.REVIEWED)),
+                ),
+            ),
+        )
+        waitFor { controller.persistedMarksForTest(file).map { it.id } == listOf("mark-c") }
+        assertEquals(draftBeforeExternalChange, controller.draftMarksForTest(file))
+        assertEquals(DocumentState.DIRTY, controller.documentStateForTest(file))
+
+        val marksFile = refreshLocalPath(marksFilePath())
+        runWriteAction { marksFile.delete(project) }
+        waitFor { controller.persistedMarksForTest(file).isEmpty() }
+        assertEquals(draftBeforeExternalChange, controller.draftMarksForTest(file))
+        assertEquals(DocumentState.DIRTY, controller.documentStateForTest(file))
+    }
+
+    fun testExternalSourceChangePrunesStaleMarksForUnopenedFile() {
+        val originalText = "alpha\nbeta\n"
+        writeSourceFile("src/prune.ts", originalText)
+        val sourceLines = splitSourceTextLines(originalText)
+        writeMarksFile(
+            mapOf(
+                "src/prune.ts" to FileMarks(
+                    listOf(
+                        createMark("keep", 0, 0, sourceLines),
+                        createMark("remove", 1, 1, sourceLines),
+                    ),
+                ),
+            ),
+        )
+        val controller = ReviewMarkerController.getInstance(project)
+        awaitInitialWorkspaceSweep(controller)
+        assertEquals(2, readMarksFile().files["src/prune.ts"]?.marks?.size)
+
+        val sourceFile = refreshLocalPath(rootDirectory.resolve("src/prune.ts"))
+        runWriteAction { VfsUtil.saveText(sourceFile, "alpha\nchanged\n") }
+        waitFor {
+            readMarksFile().files["src/prune.ts"]?.marks?.map { it.id } == listOf("keep")
+        }
+    }
+
+    fun testStoragePathMarksAreNeverPrunedOrDeletedBySweep() {
+        val invalidHash = "sha256:" + "0".repeat(64)
+        val storageMark = Mark(
+            id = "storage-1",
+            startLine = 0,
+            endLine = 0,
+            state = MarkState.REVIEWED,
+            textHash = invalidHash,
+            markedAt = "2026-10-24T10:00:00Z",
+        )
+        val missingMark = storageMark.copy(id = "missing-1")
+        val storageFile = rootDirectory.resolve(".human-review-marker/custom.bin")
+        Files.createDirectories(storageFile.parent)
+        Files.writeString(storageFile, "auxiliary content\n", StandardCharsets.UTF_8)
+        writeMarksFile(
+            mapOf(
+                ".human-review-marker/custom.bin" to FileMarks(listOf(storageMark)),
+                "src/missing.ts" to FileMarks(listOf(missingMark)),
+            ),
+        )
+        val controller = ReviewMarkerController.getInstance(project)
+        awaitInitialWorkspaceSweep(controller)
+        val sweepCountBefore = controller.workspaceSweepCompletedCountForTest()
+        controller.refreshWorkspaceStateForTest()
+        waitFor {
+            controller.workspaceSweepCompletedCountForTest() > sweepCountBefore &&
+                readMarksFile().files.keys.toSet() == setOf(".human-review-marker/custom.bin")
+        }
+    }
+
+    fun testRenamingDirectoryMigratesPersistedMarksByPrefix() {
+        writeSourceFile("src/sub/a.ts", "alpha\n")
+        writeSourceFile("src2/b.ts", "beta\n")
+        writeMarksFile(
+            mapOf(
+                "src/sub/a.ts" to FileMarks(
+                    listOf(createMark("a", 0, 0, splitSourceTextLines("alpha\n"))),
+                ),
+                "src2/b.ts" to FileMarks(
+                    listOf(createMark("b", 0, 0, splitSourceTextLines("beta\n"))),
+                ),
+            ),
+        )
+        val controller = ReviewMarkerController.getInstance(project)
+        awaitInitialWorkspaceSweep(controller)
+        val sourceDirectory = refreshLocalPath(rootDirectory.resolve("src"))
+        runWriteAction { sourceDirectory.rename(project, "lib") }
+        waitFor {
+            val files = readMarksFile().files
+            files.keys == setOf("lib/sub/a.ts", "src2/b.ts") &&
+                files["lib/sub/a.ts"]?.marks?.singleOrNull()?.id == "a"
+        }
+    }
+
+    fun testRenamingDirtyFileMigratesDraftToNewPath() {
+        writeSourceFile("src/draft.ts", "alpha\nbeta\n")
+        val file = refreshLocalPath(rootDirectory.resolve("src/draft.ts"))
+        val controller = ReviewMarkerController.getInstance(project)
+        awaitInitialWorkspaceSweep(controller)
+        myFixture.openFileInEditor(file)
+        val editor = myFixture.editor
+        val document = editor.document
+        waitForDocumentState(controller, file, DocumentState.CLEAN)
+
+        runDocumentEdit { document.insertString(0, "intro\n") }
+        waitFor { controller.hasDraftForTest(file) }
+        selectLines(editor, 2, 2)
+        controller.markSelection(editor, MarkState.REVIEWED)
+        waitFor { controller.draftMarksForTest(file)?.singleOrNull()?.startLine == 2 }
+
+        runWriteAction { file.rename(project, "renamed.ts") }
+        val renamedFile = refreshLocalPath(rootDirectory.resolve("src/renamed.ts"))
+        waitFor {
+            controller.hasDraftForTest(renamedFile) &&
+                controller.draftMarksForTest(renamedFile)?.singleOrNull()?.startLine == 2 &&
+                controller.documentStateForTest(renamedFile) == DocumentState.DIRTY
+        }
+        assertTrue(readMarksFile().files.isEmpty())
+
+        runWriteAction { FileDocumentManager.getInstance().saveDocument(document) }
+        waitFor {
+            !controller.hasDraftForTest(renamedFile) &&
+                readMarksFile().files["src/renamed.ts"]?.marks?.singleOrNull()?.startLine == 2
+        }
+        assertNull(readMarksFile().files["src/draft.ts"])
+    }
+
+    fun testDeletingSourceFileRemovesMarksEntry() {
+        writeSourceFile("src/gone.ts", "alpha\n")
+        writeMarksFile(
+            mapOf(
+                "src/gone.ts" to FileMarks(
+                    listOf(createMark("gone", 0, 0, splitSourceTextLines("alpha\n"))),
+                ),
+            ),
+        )
+        val controller = ReviewMarkerController.getInstance(project)
+        awaitInitialWorkspaceSweep(controller)
+        val file = refreshLocalPath(rootDirectory.resolve("src/gone.ts"))
+        runWriteAction { file.delete(project) }
+        waitFor { readMarksFile().files["src/gone.ts"] == null }
+    }
+
+    fun testExternalRefreshRenameCleansOldPathWithoutMigrating() {
+        writeSourceFile("src/old.ts", "alpha\n")
+        val file = refreshLocalPath(rootDirectory.resolve("src/old.ts"))
+        writeMarksFile(
+            mapOf(
+                "src/old.ts" to FileMarks(
+                    listOf(createMark("old", 0, 0, splitSourceTextLines("alpha\n"))),
+                ),
+            ),
+        )
+        val controller = ReviewMarkerController.getInstance(project)
+        awaitInitialWorkspaceSweep(controller)
+        val renameEvent = VFilePropertyChangeEvent(
+            VFileEvent.REFRESH_REQUESTOR,
+            file,
+            "name",
+            "old.ts",
+            "new.ts",
+        )
+        RefreshQueue.getInstance().processEvents(true, listOf(renameEvent))
+        waitFor { readMarksFile().files.isEmpty() }
+    }
+
+    fun testRenamingFileRightAfterSaveStillCommitsDraftToNewPath() {
+        writeSourceFile("src/save-rename.ts", "abc\n")
+        val file = refreshLocalPath(rootDirectory.resolve("src/save-rename.ts"))
+        val controller = ReviewMarkerController.getInstance(project)
+        awaitInitialWorkspaceSweep(controller)
+        myFixture.openFileInEditor(file)
+        val editor = myFixture.editor
+        val document = editor.document
+        waitForDocumentState(controller, file, DocumentState.CLEAN)
+
+        runDocumentEdit { document.insertString(0, "intro\n") }
+        waitFor { controller.hasDraftForTest(file) }
+        selectLines(editor, 1, 1)
+        controller.markSelection(editor, MarkState.REVIEWED)
+        waitFor { controller.draftMarksForTest(file)?.singleOrNull()?.startLine == 1 }
+
+        runWriteAction { FileDocumentManager.getInstance().saveDocument(document) }
+        runWriteAction { file.rename(project, "save-renamed.ts") }
+        val renamedFile = refreshLocalPath(rootDirectory.resolve("src/save-renamed.ts"))
+        waitFor {
+            !controller.hasDraftForTest(renamedFile) &&
+                readMarksFile().files["src/save-renamed.ts"]?.marks?.singleOrNull()?.startLine == 1 &&
+                readMarksFile().files["src/save-rename.ts"] == null
+        }
+        val savedMark = readMarksFile().files.getValue("src/save-renamed.ts").marks.single()
+        assertEquals(
+            hashMarkedLines(splitSourceTextLines("intro\nabc\n"), 1, 1),
+            savedMark.textHash,
+        )
+    }
+
+    fun testWorkspaceFallbackReloadsExternallyWrittenMarks() {
+        writeSourceFile("src/focus.ts", "alpha\n")
+        val file = refreshLocalPath(rootDirectory.resolve("src/focus.ts"))
+        val controller = ReviewMarkerController.getInstance(project)
+        awaitInitialWorkspaceSweep(controller)
+        myFixture.openFileInEditor(file)
+        val editor = myFixture.editor
+        waitForDocumentState(controller, file, DocumentState.CLEAN)
+
+        writeMarksFile(
+            mapOf(
+                "src/focus.ts" to FileMarks(
+                    listOf(createMark("fallback", 0, 0, splitSourceTextLines("alpha\n"))),
+                ),
+            ),
+        )
+        val sweepCountBefore = controller.workspaceSweepCompletedCountForTest()
+        controller.refreshWorkspaceStateForTest()
+        waitFor {
+            controller.workspaceSweepCompletedCountForTest() > sweepCountBefore &&
+                controller.persistedMarksForTest(file).map { it.id } == listOf("fallback") &&
+                renderedMarkCount(editor) == 1
+        }
+    }
+
     private fun waitForDocumentState(
         controller: ReviewMarkerController,
         file: VirtualFile,
@@ -238,11 +503,25 @@ class ReviewMarkerControllerPlatformTest : BasePlatformTestCase() {
         }
     }
 
-    private fun waitFor(timeoutMilliseconds: Int = 15_000, condition: () -> Boolean) {
+    private fun awaitInitialWorkspaceSweep(controller: ReviewMarkerController) {
+        waitFor { controller.workspaceSweepCompletedCountForTest() >= 1L }
+    }
+
+    private fun renderedMarkCount(editor: Editor): Int {
+        return editor.markupModel.allHighlighters.count { highlighter ->
+            highlighter.layer == HighlighterLayer.ADDITIONAL_SYNTAX && highlighter.gutterIconRenderer != null
+        }
+    }
+
+    private fun marksFilePath(): Path {
+        return rootDirectory.resolve(".human-review-marker").resolve("marks.json")
+    }
+
+    private fun waitFor(timeoutSeconds: Int = 15, condition: () -> Boolean) {
         PlatformTestUtil.waitWithEventsDispatching(
             "Condition was not satisfied within timeout",
             { condition() },
-            timeoutMilliseconds,
+            timeoutSeconds,
         )
     }
 
@@ -282,6 +561,18 @@ class ReviewMarkerControllerPlatformTest : BasePlatformTestCase() {
         Files.writeString(path, content, StandardCharsets.UTF_8)
     }
 
+    private fun writeMarksFileThroughVfs(files: Map<String, FileMarks>) {
+        val content = serializeMarksFile(MarksFile(files = files))
+        runWriteAction {
+            val rootVirtualFile = refreshLocalPath(rootDirectory)
+            val marksDirectory = rootVirtualFile.findChild(".human-review-marker")
+                ?: rootVirtualFile.createChildDirectory(project, ".human-review-marker")
+            val marksFile = marksDirectory.findChild("marks.json")
+                ?: marksDirectory.createChildData(project, "marks.json")
+            VfsUtil.saveText(marksFile, content)
+        }
+    }
+
     private fun writeMarksFile(files: Map<String, FileMarks>) {
         val marksDirectory = Files.createDirectories(rootDirectory.resolve(".human-review-marker"))
         Files.writeString(
@@ -304,12 +595,13 @@ class ReviewMarkerControllerPlatformTest : BasePlatformTestCase() {
         startLine: Int,
         endLine: Int,
         lines: List<String>,
+        state: MarkState = MarkState.REVIEWED,
     ): Mark {
         return Mark(
             id = id,
             startLine = startLine,
             endLine = endLine,
-            state = MarkState.REVIEWED,
+            state = state,
             textHash = hashMarkedLines(lines, startLine, endLine),
             markedAt = "2026-10-24T10:00:00Z",
         )

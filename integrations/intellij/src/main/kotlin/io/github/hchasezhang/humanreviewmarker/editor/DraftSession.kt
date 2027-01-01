@@ -10,10 +10,26 @@ import io.github.hchasezhang.humanreviewmarker.core.applyDraftChanges
 import io.github.hchasezhang.humanreviewmarker.core.clearAllInDraft
 import io.github.hchasezhang.humanreviewmarker.core.clearRangeInDraft
 import io.github.hchasezhang.humanreviewmarker.core.createMarkDraftWithChanges
+import io.github.hchasezhang.humanreviewmarker.core.mapRelativePathUnderRename
 import io.github.hchasezhang.humanreviewmarker.core.markRangeInDraft
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
+
+/** A rename or move between workspace roots expressed with POSIX relative paths. */
+data class DraftPathRename(
+    val oldRootDirectory: Path,
+    val oldRelativePath: String,
+    val newRootDirectory: Path,
+    val newRelativePath: String,
+)
+
+/** A pending commit whose target was redirected by an in-process rename. */
+data class PendingCommitMigration(
+    val previousKey: String,
+    val newEntry: PendingMarkCommit,
+    val displacedKey: String?,
+)
 
 /** A save commit that failed to write `marks.json` and waits for a retry. */
 class PendingMarkCommit(
@@ -156,6 +172,56 @@ class DraftSession {
         revisions.remove(key)
     }
 
+    /**
+     * Redirects drafts, document states, revision counters, and pending commits
+     * whose absolute paths equal or live under the renamed path. Returns the
+     * pending commit entries that were replaced so callers can reschedule
+     * their retries against the new target.
+     */
+    fun migrateRenamedPaths(rename: DraftPathRename): List<PendingCommitMigration> {
+        val oldBase = rename.oldRootDirectory.resolve(rename.oldRelativePath).toAbsolutePath().normalize()
+        val newBase = rename.newRootDirectory.resolve(rename.newRelativePath).toAbsolutePath().normalize()
+        if (oldBase == newBase) {
+            return emptyList()
+        }
+        migrateKeyedEntries(drafts, oldBase, newBase)
+        migrateKeyedEntries(states, oldBase, newBase)
+        migrateKeyedEntries(revisions, oldBase, newBase)
+        val migrations = mutableListOf<PendingCommitMigration>()
+        for (entry in pendingCommits.values.toList()) {
+            val mappedKey = mapAbsoluteKeyUnderRename(entry.key, oldBase, newBase) ?: continue
+            if (mappedKey == entry.key) {
+                continue
+            }
+            val mappedRelativePath = mapRelativePathUnderRename(
+                entry.relativePath,
+                rename.oldRelativePath,
+                rename.newRelativePath,
+            ) ?: continue
+            if (!pendingCommits.remove(entry.key, entry)) {
+                continue
+            }
+            val displacedEntry = pendingCommits[mappedKey]
+            val newEntry = PendingMarkCommit(
+                key = mappedKey,
+                rootDirectory = rename.newRootDirectory,
+                relativePath = mappedRelativePath,
+                draft = entry.draft,
+                savedLines = entry.savedLines,
+                retryCount = entry.retryCount,
+            )
+            pendingCommits[mappedKey] = newEntry
+            migrations.add(
+                PendingCommitMigration(
+                    previousKey = entry.key,
+                    newEntry = newEntry,
+                    displacedKey = displacedEntry?.key,
+                ),
+            )
+        }
+        return migrations
+    }
+
     fun enqueuePendingCommit(
         key: String,
         rootDirectory: Path,
@@ -198,4 +264,36 @@ class DraftSession {
     private fun bumpRevision(key: String) {
         revisions.getOrPut(key) { AtomicLong(0) }.incrementAndGet()
     }
+
+    private fun <T> migrateKeyedEntries(
+        entries: ConcurrentHashMap<String, T>,
+        oldBase: Path,
+        newBase: Path,
+    ) {
+        for (key in entries.keys.toList()) {
+            val mappedKey = mapAbsoluteKeyUnderRename(key, oldBase, newBase) ?: continue
+            if (mappedKey == key) {
+                continue
+            }
+            val value = entries.remove(key) ?: continue
+            entries[mappedKey] = value
+        }
+    }
+
+}
+
+/** Maps an absolute document key equal to or nested under [oldBase] to [newBase]. */
+internal fun mapAbsoluteKeyUnderRename(key: String, oldBase: Path, newBase: Path): String? {
+    val keyPath = try {
+        Path.of(key).toAbsolutePath().normalize()
+    } catch (_: Exception) {
+        return null
+    }
+    if (keyPath == oldBase) {
+        return newBase.toString()
+    }
+    if (!keyPath.startsWith(oldBase)) {
+        return null
+    }
+    return newBase.resolve(oldBase.relativize(keyPath)).normalize().toString()
 }

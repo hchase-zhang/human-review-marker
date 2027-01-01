@@ -50,6 +50,18 @@ class IntelliJWorkspaceResolverPlatformTest : BasePlatformTestCase() {
         assertNull(resolver.resolve(directory))
     }
 
+    fun testResolvesPathStringsForMissingFilesAndDirectories() {
+        val sourceDirectory = Files.createDirectories(rootDirectory.resolve("src"))
+        val resolver = IntelliJWorkspaceResolver(project)
+
+        val missingFile = resolver.resolvePath(rootDirectory.resolve("src/missing.ts").toString())
+        assertNotNull(missingFile)
+        assertEquals("src/missing.ts", missingFile?.relativePath)
+        val directory = resolver.resolvePath(sourceDirectory.toString())
+        assertEquals("src", directory?.relativePath)
+        assertNull(resolver.resolvePath(rootDirectory.parent.resolve("outside.ts").toString()))
+    }
+
     private fun refreshLocalPath(path: Path): VirtualFile {
         return requireNotNull(LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)) {
             "Cannot find VFS file for $path"

@@ -23,35 +23,52 @@ import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.openapi.vfs.newvfs.BulkFileListener
 import com.intellij.openapi.vfs.newvfs.events.VFileContentChangeEvent
+import com.intellij.openapi.vfs.newvfs.events.VFileCreateEvent
+import com.intellij.openapi.vfs.newvfs.events.VFileDeleteEvent
 import com.intellij.openapi.vfs.newvfs.events.VFileEvent
+import com.intellij.openapi.vfs.newvfs.events.VFileMoveEvent
+import com.intellij.openapi.vfs.newvfs.events.VFilePropertyChangeEvent
 import com.intellij.openapi.wm.IdeFrame
 import com.intellij.util.Alarm
 import io.github.hchasezhang.humanreviewmarker.core.DocumentState
 import io.github.hchasezhang.humanreviewmarker.core.LinePosition
 import io.github.hchasezhang.humanreviewmarker.core.LineRange
+import io.github.hchasezhang.humanreviewmarker.core.MARKS_DIRECTORY
+import io.github.hchasezhang.humanreviewmarker.core.MARKS_FILE_RELATIVE_PATH
 import io.github.hchasezhang.humanreviewmarker.core.Mark
 import io.github.hchasezhang.humanreviewmarker.core.MarkDraft
 import io.github.hchasezhang.humanreviewmarker.core.MarkOperationContext
 import io.github.hchasezhang.humanreviewmarker.core.MarkState
+import io.github.hchasezhang.humanreviewmarker.core.OpenSourceDocumentSnapshot
 import io.github.hchasezhang.humanreviewmarker.core.Selection
+import io.github.hchasezhang.humanreviewmarker.core.StaleMarkCleanupInput
 import io.github.hchasezhang.humanreviewmarker.core.TextChange
 import io.github.hchasezhang.humanreviewmarker.core.applyMarkState
 import io.github.hchasezhang.humanreviewmarker.core.clearMarksInRange
 import io.github.hchasezhang.humanreviewmarker.core.computeLineChanges
+import io.github.hchasezhang.humanreviewmarker.core.isMarksStoragePath
+import io.github.hchasezhang.humanreviewmarker.core.mapRelativePathUnderRename
 import io.github.hchasezhang.humanreviewmarker.core.mergeMarksOnSave
 import io.github.hchasezhang.humanreviewmarker.core.resolveDocumentState
 import io.github.hchasezhang.humanreviewmarker.core.selectionToLineRange
 import io.github.hchasezhang.humanreviewmarker.core.sha256Prefixed
+import io.github.hchasezhang.humanreviewmarker.core.shouldPruneStaleMarks
 import io.github.hchasezhang.humanreviewmarker.core.splitSourceTextLines
+import io.github.hchasezhang.humanreviewmarker.core.validateMarksAgainstLines
+import io.github.hchasezhang.humanreviewmarker.normalizeAbsolutePathForMatching
 import io.github.hchasezhang.humanreviewmarker.storage.MarksTransactionStatus
+import io.github.hchasezhang.humanreviewmarker.storage.PathRename
 import io.github.hchasezhang.humanreviewmarker.storage.WorkspaceMarksStore
 import java.io.IOException
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 import java.nio.file.Path
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -79,11 +96,15 @@ class ReviewMarkerController(private val project: Project) : Disposable {
     private val requestedRootLoads = ConcurrentHashMap.newKeySet<Path>()
     private val pendingRetryTasks = ConcurrentHashMap<String, Runnable>()
     private val committingKeys = ConcurrentHashMap.newKeySet<String>()
+    private val activeSaveCommits = ConcurrentHashMap.newKeySet<ActiveSaveCommit>()
     private val reconcileInFlight = ConcurrentHashMap.newKeySet<String>()
     private val reconcileRequested = ConcurrentHashMap.newKeySet<String>()
     private val pendingPreChanges =
         Collections.synchronizedMap(IdentityHashMap<Document, PendingPreChange>())
     private val deferredCloseDocuments = ConcurrentHashMap<String, Document>()
+    private val pendingDeleteTasks = ConcurrentHashMap<String, Runnable>()
+    private val workspaceSweepInFlight = AtomicBoolean(false)
+    private val workspaceSweepCompletedCount = AtomicLong(0)
     private val reconcileAppliedCount = AtomicLong(0)
     private val disposed = AtomicBoolean(false)
 
@@ -95,6 +116,7 @@ class ReviewMarkerController(private val project: Project) : Disposable {
             }
             refreshAllEditors()
             reconcileAllOpenDocuments()
+            refreshWorkspaceState()
         }
     }
 
@@ -133,7 +155,9 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         editorStates.clear()
         pendingPreChanges.clear()
         deferredCloseDocuments.clear()
+        pendingDeleteTasks.clear()
         committingKeys.clear()
+        activeSaveCommits.clear()
         reconcileInFlight.clear()
         reconcileRequested.clear()
     }
@@ -169,12 +193,14 @@ class ReviewMarkerController(private val project: Project) : Disposable {
             FileDocumentManagerListener.TOPIC,
             object : FileDocumentManagerListener {
                 override fun fileContentReloaded(file: VirtualFile, document: Document) {
+                    val filePath = file.path
                     application.invokeLater {
                         if (disposed.get() || project.isDisposed) {
                             return@invokeLater
                         }
                         scheduleReconcile(document)
                         renderEditorsForDocument(document)
+                        scheduleSourcePruneForPath(filePath)
                     }
                 }
 
@@ -190,13 +216,11 @@ class ReviewMarkerController(private val project: Project) : Disposable {
             VirtualFileManager.VFS_CHANGES,
             object : BulkFileListener {
                 override fun after(events: List<VFileEvent>) {
-                    if (disposed.get()) {
+                    if (disposed.get() || events.isEmpty()) {
                         return
                     }
                     for (event in events) {
-                        if (event is VFileContentChangeEvent && event.isFromSave) {
-                            handleSavedSourceFile(event.file)
-                        }
+                        dispatchVfsEvent(event)
                     }
                 }
             },
@@ -210,6 +234,7 @@ class ReviewMarkerController(private val project: Project) : Disposable {
                             return@invokeLater
                         }
                         triggerPendingCommitRetriesNow()
+                        refreshWorkspaceState()
                     }
                 }
             },
@@ -234,7 +259,15 @@ class ReviewMarkerController(private val project: Project) : Disposable {
     }
 
     private fun fileKeyOf(resolved: ResolvedWorkspaceFile): String {
-        return resolved.rootDirectory.resolve(resolved.relativePath).normalize().toString()
+        return fileKeyOf(resolved.rootDirectory, resolved.relativePath)
+    }
+
+    private fun fileKeyOf(rootDirectory: Path, relativePath: String): String {
+        return rootDirectory.resolve(relativePath).normalize().toString()
+    }
+
+    private fun absolutePathKey(rootDirectory: Path, relativePath: String): String {
+        return normalizeAbsolutePathForMatching(fileKeyOf(rootDirectory, relativePath))
     }
 
     private fun describeError(error: Throwable): String {
@@ -434,6 +467,12 @@ class ReviewMarkerController(private val project: Project) : Disposable {
                 }
                 if (document.modificationStamp != modificationStamp) {
                     finishReconcile(key, document, requestAgain = true)
+                    return@invokeLater
+                }
+                val currentResolved = runWithReadAccess { resolver.resolve(file) }
+                if (currentResolved == null || fileKeyOf(currentResolved) != key) {
+                    finishReconcile(key, document)
+                    scheduleReconcile(document)
                     return@invokeLater
                 }
                 reconcileAppliedCount.incrementAndGet()
@@ -696,6 +735,543 @@ class ReviewMarkerController(private val project: Project) : Disposable {
                 refreshAllEditors()
             }
         }
+    }
+
+    // endregion
+
+    // region Multi-IDE sync and external cleanup
+
+    private fun dispatchVfsEvent(event: VFileEvent) {
+        when (event) {
+            is VFileContentChangeEvent -> {
+                if (event.isFromSave) {
+                    handleSavedSourceFile(event.file)
+                } else {
+                    scheduleSourcePruneForPath(event.path)
+                }
+            }
+            is VFileCreateEvent -> scheduleStorageReloadForPath(event.path)
+            is VFileDeleteEvent -> scheduleDeleteEventForPath(event.path)
+            is VFilePropertyChangeEvent -> {
+                if (event.isRename) {
+                    handlePathRename(event.oldPath, event.newPath, fromRefresh = event.isFromRefresh())
+                }
+            }
+            is VFileMoveEvent -> handlePathRename(event.oldPath, event.newPath, fromRefresh = event.isFromRefresh())
+        }
+    }
+
+    private fun isTrackedStoragePath(relativePath: String): Boolean {
+        return relativePath == MARKS_FILE_RELATIVE_PATH || relativePath == MARKS_DIRECTORY
+    }
+
+    private fun scheduleStorageReloadForPath(rawPath: String) {
+        val application = ApplicationManager.getApplication()
+        application.invokeLater {
+            if (disposed.get() || project.isDisposed) {
+                return@invokeLater
+            }
+            val resolved = runWithReadAccess { resolver.resolvePath(rawPath) } ?: return@invokeLater
+            if (isTrackedStoragePath(resolved.relativePath)) {
+                reloadRootInBackground(resolved.rootDirectory)
+            }
+        }
+    }
+
+    private fun reloadRootInBackground(rootDirectory: Path) {
+        val application = ApplicationManager.getApplication()
+        application.executeOnPooledThread {
+            if (disposed.get() || project.isDisposed) {
+                return@executeOnPooledThread
+            }
+            val changed = try {
+                store.reloadRoot(rootDirectory)
+            } catch (error: Exception) {
+                log.warn("Failed to reload review marks for $rootDirectory: ${describeError(error)}")
+                false
+            }
+            application.invokeLater {
+                if (disposed.get() || project.isDisposed) {
+                    return@invokeLater
+                }
+                if (changed) {
+                    triggerPendingCommitRetriesNow()
+                }
+                refreshAllEditors()
+            }
+        }
+    }
+
+    private fun scheduleSourcePruneForPath(rawPath: String) {
+        val application = ApplicationManager.getApplication()
+        application.invokeLater {
+            if (disposed.get() || project.isDisposed) {
+                return@invokeLater
+            }
+            val resolved = runWithReadAccess { resolver.resolvePath(rawPath) } ?: return@invokeLater
+            if (isTrackedStoragePath(resolved.relativePath)) {
+                reloadRootInBackground(resolved.rootDirectory)
+                return@invokeLater
+            }
+            if (isMarksStoragePath(resolved.relativePath)) {
+                return@invokeLater
+            }
+            application.executeOnPooledThread {
+                if (disposed.get() || project.isDisposed) {
+                    return@executeOnPooledThread
+                }
+                val removedCount = pruneStaleMarksForSource(resolved.rootDirectory, resolved.relativePath)
+                if (removedCount > 0) {
+                    application.invokeLater {
+                        if (!disposed.get() && !project.isDisposed) {
+                            refreshAllEditors()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun scheduleDeleteEventForPath(rawPath: String) {
+        val application = ApplicationManager.getApplication()
+        application.invokeLater {
+            if (disposed.get() || project.isDisposed) {
+                return@invokeLater
+            }
+            val resolved = runWithReadAccess { resolver.resolvePath(rawPath) } ?: return@invokeLater
+            if (isTrackedStoragePath(resolved.relativePath)) {
+                reloadRootInBackground(resolved.rootDirectory)
+                return@invokeLater
+            }
+            if (isMarksStoragePath(resolved.relativePath)) {
+                return@invokeLater
+            }
+            scheduleSourceDeletionCleanup(resolved, requireMissing = true)
+        }
+    }
+
+    private fun scheduleSourceDeletionCleanup(
+        resolved: ResolvedWorkspaceFile,
+        requireMissing: Boolean,
+    ) {
+        val application = ApplicationManager.getApplication()
+        val absoluteKey = absolutePathKey(resolved.rootDirectory, resolved.relativePath)
+        val task = object : Runnable {
+            override fun run() {
+                pendingDeleteTasks.remove(absoluteKey, this)
+                if (disposed.get() || project.isDisposed) {
+                    return
+                }
+                if (requireMissing) {
+                    val sourcePath = resolved.rootDirectory.resolve(resolved.relativePath)
+                    if (Files.exists(sourcePath)) {
+                        return
+                    }
+                }
+                if (committingKeys.contains(fileKeyOf(resolved))) {
+                    return
+                }
+                val status = try {
+                    store.deleteFileMarks(resolved.rootDirectory, resolved.relativePath)
+                } catch (error: Exception) {
+                    log.warn(
+                        "Failed to delete review marks for ${resolved.relativePath}: ${describeError(error)}",
+                    )
+                    return
+                }
+                if (status == MarksTransactionStatus.WRITTEN) {
+                    application.invokeLater {
+                        if (!disposed.get() && !project.isDisposed) {
+                            refreshAllEditors()
+                        }
+                    }
+                }
+            }
+        }
+        pendingDeleteTasks.put(absoluteKey, task)?.let { previous -> alarm.cancelRequest(previous) }
+        alarm.addRequest(task, DELETED_SOURCE_SETTLE_MILLISECONDS)
+    }
+
+    private fun handlePathRename(oldPath: String, newPath: String, fromRefresh: Boolean) {
+        val application = ApplicationManager.getApplication()
+        if (!application.isDispatchThread) {
+            application.invokeLater { handlePathRename(oldPath, newPath, fromRefresh) }
+            return
+        }
+        if (disposed.get() || project.isDisposed) {
+            return
+        }
+        val oldResolved = runWithReadAccess { resolver.resolvePath(oldPath) }
+        val newResolved = runWithReadAccess { resolver.resolvePath(newPath) }
+        val oldIsStorage = oldResolved != null && isMarksStoragePath(oldResolved.relativePath)
+        val newIsStorage = newResolved != null && isMarksStoragePath(newResolved.relativePath)
+        if (oldIsStorage || newIsStorage) {
+            val rootsToReload = LinkedHashSet<Path>()
+            if (oldResolved != null && isTrackedStoragePath(oldResolved.relativePath)) {
+                rootsToReload.add(oldResolved.rootDirectory)
+            }
+            if (newResolved != null && isTrackedStoragePath(newResolved.relativePath)) {
+                rootsToReload.add(newResolved.rootDirectory)
+            }
+            for (rootDirectory in rootsToReload) {
+                reloadRootInBackground(rootDirectory)
+            }
+            return
+        }
+        if (fromRefresh) {
+            val previousResolved = oldResolved ?: return
+            if (isMarksStoragePath(previousResolved.relativePath)) {
+                return
+            }
+            pendingDeleteTasks.remove(
+                absolutePathKey(previousResolved.rootDirectory, previousResolved.relativePath),
+            )?.let { task -> alarm.cancelRequest(task) }
+            scheduleSourceDeletionCleanup(previousResolved, requireMissing = false)
+            return
+        }
+        if (oldResolved == null || newResolved == null) {
+            return
+        }
+        if (
+            oldResolved.rootDirectory == newResolved.rootDirectory &&
+            oldResolved.relativePath == newResolved.relativePath
+        ) {
+            return
+        }
+        val oldAbsoluteKey = absolutePathKey(oldResolved.rootDirectory, oldResolved.relativePath)
+        pendingDeleteTasks.remove(oldAbsoluteKey)?.let { task -> alarm.cancelRequest(task) }
+        val rename = PathRename(
+            oldRootDirectory = oldResolved.rootDirectory,
+            oldRelativePath = oldResolved.relativePath,
+            newRootDirectory = newResolved.rootDirectory,
+            newRelativePath = newResolved.relativePath,
+        )
+        val pendingMigrations = session.migrateRenamedPaths(
+            DraftPathRename(
+                oldRootDirectory = rename.oldRootDirectory,
+                oldRelativePath = rename.oldRelativePath,
+                newRootDirectory = rename.newRootDirectory,
+                newRelativePath = rename.newRelativePath,
+            ),
+        )
+        for (migration in pendingMigrations) {
+            cancelPendingRetry(migration.previousKey)
+            migration.displacedKey?.let { displacedKey -> cancelPendingRetry(displacedKey) }
+        }
+        val renameBarrier = CompletableFuture<Unit>()
+        migrateActiveCommitState(rename, newResolved.rootVirtualFile, renameBarrier)
+        application.executeOnPooledThread {
+            try {
+                if (!disposed.get() && !project.isDisposed) {
+                    store.renamePaths(listOf(rename))
+                }
+            } catch (error: Exception) {
+                log.warn(
+                    "Failed to migrate review marks from ${rename.oldRelativePath} to ${rename.newRelativePath}: ${describeError(error)}",
+                )
+            } finally {
+                renameBarrier.complete(Unit)
+            }
+            application.invokeLater {
+                if (disposed.get() || project.isDisposed) {
+                    return@invokeLater
+                }
+                for (migration in pendingMigrations) {
+                    schedulePendingCommitRetry(migration.newEntry, 0L)
+                }
+                refreshAllEditors()
+                reconcileAllOpenDocuments()
+            }
+        }
+    }
+
+    /**
+     * Redirects active save commits and deferred close entries to the renamed
+     * path so in-flight commits write the new location instead of abandoning or
+     * writing back to the old path. Active commits wait on [renameBarrier]
+     * before writing so the store rename transaction finishes first.
+     */
+    private fun migrateActiveCommitState(
+        rename: PathRename,
+        newRootVirtualFile: VirtualFile,
+        renameBarrier: CompletableFuture<Unit>,
+    ) {
+        val oldBase = rename.oldRootDirectory.resolve(rename.oldRelativePath).toAbsolutePath().normalize()
+        val newBase = rename.newRootDirectory.resolve(rename.newRelativePath).toAbsolutePath().normalize()
+        for (commit in activeSaveCommits.toList()) {
+            val mappedKey = mapAbsoluteKeyUnderRename(commit.key, oldBase, newBase) ?: continue
+            val mappedRelativePath = mapRelativePathUnderRename(
+                commit.resolved.relativePath,
+                rename.oldRelativePath,
+                rename.newRelativePath,
+            ) ?: continue
+            val previousKey = commit.key
+            commit.key = mappedKey
+            commit.resolved = ResolvedWorkspaceFile(
+                rootDirectory = rename.newRootDirectory,
+                rootVirtualFile = newRootVirtualFile,
+                relativePath = mappedRelativePath,
+            )
+            commit.renameBarrier = renameBarrier
+            committingKeys.remove(previousKey)
+            committingKeys.add(mappedKey)
+        }
+        for (key in deferredCloseDocuments.keys.toList()) {
+            val mappedKey = mapAbsoluteKeyUnderRename(key, oldBase, newBase) ?: continue
+            if (mappedKey == key) {
+                continue
+            }
+            val document = deferredCloseDocuments.remove(key) ?: continue
+            deferredCloseDocuments[mappedKey] = document
+        }
+    }
+
+    private fun refreshWorkspaceState() {
+        if (disposed.get() || project.isDisposed) {
+            return
+        }
+        val application = ApplicationManager.getApplication()
+        if (!application.isDispatchThread) {
+            application.invokeLater { refreshWorkspaceState() }
+            return
+        }
+        if (!workspaceSweepInFlight.compareAndSet(false, true)) {
+            return
+        }
+        val rootDirectories = runWithReadAccess { resolver.contentRootDirectories() }
+        application.executeOnPooledThread {
+            var reloadedAny = false
+            try {
+                for (rootDirectory in rootDirectories) {
+                    if (disposed.get() || project.isDisposed) {
+                        break
+                    }
+                    val changed = try {
+                        store.reloadRoot(rootDirectory)
+                    } catch (error: Exception) {
+                        log.warn("Failed to reload review marks for $rootDirectory: ${describeError(error)}")
+                        false
+                    }
+                    if (changed) {
+                        reloadedAny = true
+                    }
+                    cleanMissingTrackedSources(rootDirectory)
+                    if (disposed.get() || project.isDisposed) {
+                        break
+                    }
+                    pruneTrackedSources(rootDirectory)
+                }
+            } finally {
+                application.invokeLater {
+                    workspaceSweepInFlight.set(false)
+                    workspaceSweepCompletedCount.incrementAndGet()
+                    if (disposed.get() || project.isDisposed) {
+                        return@invokeLater
+                    }
+                    if (reloadedAny) {
+                        triggerPendingCommitRetriesNow()
+                    }
+                    refreshAllEditors()
+                }
+            }
+        }
+    }
+
+    private fun cleanMissingTrackedSources(rootDirectory: Path) {
+        val trackedPaths = try {
+            store.getTrackedFilePaths(rootDirectory)
+        } catch (error: Exception) {
+            log.warn("Failed to list review marks for $rootDirectory: ${describeError(error)}")
+            return
+        }
+        val missingPaths = mutableListOf<String>()
+        for (relativePath in trackedPaths) {
+            if (isMarksStoragePath(relativePath)) {
+                continue
+            }
+            if (hasPendingDraftState(fileKeyOf(rootDirectory, relativePath))) {
+                continue
+            }
+            if (!Files.exists(rootDirectory.resolve(relativePath))) {
+                missingPaths.add(relativePath)
+            }
+        }
+        if (missingPaths.isEmpty()) {
+            return
+        }
+        val result = try {
+            store.deleteFileMarksForPaths(rootDirectory, missingPaths)
+        } catch (error: Exception) {
+            log.warn("Failed to delete review marks for missing sources in $rootDirectory: ${describeError(error)}")
+            return
+        }
+        if (result.removedMarks > 0) {
+            log.info(
+                "[review] Removed ${result.removedMarks} mark(s) for ${missingPaths.size} missing source file(s).",
+            )
+        }
+    }
+
+    private fun pruneTrackedSources(rootDirectory: Path) {
+        val trackedPaths = try {
+            store.getTrackedFilePaths(rootDirectory)
+        } catch (error: Exception) {
+            log.warn("Failed to list review marks for $rootDirectory: ${describeError(error)}")
+            return
+        }
+        for (relativePath in trackedPaths) {
+            if (disposed.get() || project.isDisposed) {
+                return
+            }
+            if (isMarksStoragePath(relativePath)) {
+                continue
+            }
+            pruneStaleMarksForSource(rootDirectory, relativePath)
+        }
+    }
+
+    private fun pruneStaleMarksForSource(rootDirectory: Path, relativePath: String): Int {
+        if (disposed.get() || project.isDisposed) {
+            return 0
+        }
+        if (isMarksStoragePath(relativePath)) {
+            return 0
+        }
+        val key = fileKeyOf(rootDirectory, relativePath)
+        if (hasPendingDraftState(key)) {
+            return 0
+        }
+        try {
+            store.ensureRootLoaded(rootDirectory)
+        } catch (error: Exception) {
+            log.warn("Failed to load review marks for $rootDirectory: ${describeError(error)}")
+            return 0
+        }
+        if (store.getMarks(rootDirectory, relativePath).isEmpty()) {
+            return 0
+        }
+        val sourcePath = rootDirectory.resolve(relativePath)
+        val virtualFile = findVirtualFileForPath(sourcePath)
+        val sourceText = loadSourceTextForPrune(virtualFile, sourcePath) ?: return 0
+        if (hasPendingDraftState(key)) {
+            return 0
+        }
+        val documentSnapshot = readOpenDocumentSnapshot(virtualFile)
+        val shouldPrune = shouldPruneStaleMarks(
+            StaleMarkCleanupInput(
+                relativePath = relativePath,
+                hasMarks = true,
+                document = documentSnapshot?.let { snapshot ->
+                    OpenSourceDocumentSnapshot(snapshot.isDirty, snapshot.bufferText, sourceText)
+                },
+            ),
+        )
+        if (!shouldPrune) {
+            return 0
+        }
+        var removedCount = 0
+        val status = try {
+            store.updateFileMarks(rootDirectory, relativePath) { currentMarks ->
+                if (disposed.get() || project.isDisposed || hasPendingDraftState(key)) {
+                    removedCount = 0
+                    return@updateFileMarks currentMarks
+                }
+                val currentSourceText = loadSourceTextForPrune(virtualFile, sourcePath)
+                if (currentSourceText == null || currentSourceText != sourceText) {
+                    removedCount = 0
+                    return@updateFileMarks currentMarks
+                }
+                val currentSnapshot = readOpenDocumentSnapshot(virtualFile)
+                if (currentSnapshot != null) {
+                    val stillPrunable = shouldPruneStaleMarks(
+                        StaleMarkCleanupInput(
+                            relativePath = relativePath,
+                            hasMarks = true,
+                            document = OpenSourceDocumentSnapshot(
+                                currentSnapshot.isDirty,
+                                currentSnapshot.bufferText,
+                                currentSourceText,
+                            ),
+                        ),
+                    )
+                    if (!stillPrunable) {
+                        removedCount = 0
+                        return@updateFileMarks currentMarks
+                    }
+                }
+                val sourceLines = splitSourceTextLines(currentSourceText)
+                val validMarks = validateMarksAgainstLines(currentMarks, sourceLines)
+                removedCount = currentMarks.size - validMarks.size
+                validMarks
+            }
+        } catch (error: Exception) {
+            log.warn("Failed to prune review marks for $relativePath: ${describeError(error)}")
+            return 0
+        }
+        if (status != MarksTransactionStatus.WRITTEN || removedCount <= 0) {
+            return 0
+        }
+        log.info("[review] Removed $removedCount mark(s) from $relativePath because the source file changed.")
+        return removedCount
+    }
+
+    private fun findVirtualFileForPath(path: Path): VirtualFile? {
+        return try {
+            runWithReadAccess { LocalFileSystem.getInstance().findFileByNioFile(path) }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun loadSourceTextForPrune(virtualFile: VirtualFile?, sourcePath: Path): String? {
+        if (virtualFile != null) {
+            val textFromVfs = try {
+                runWithReadAccess {
+                    if (virtualFile.isValid && !virtualFile.isDirectory) {
+                        VfsUtilCore.loadText(virtualFile)
+                    } else {
+                        null
+                    }
+                }
+            } catch (_: Exception) {
+                null
+            }
+            if (textFromVfs != null) {
+                return textFromVfs
+            }
+        }
+        return try {
+            if (Files.isRegularFile(sourcePath)) {
+                Files.readString(sourcePath, StandardCharsets.UTF_8)
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun readOpenDocumentSnapshot(virtualFile: VirtualFile?): OpenDocumentSnapshot? {
+        if (virtualFile == null) {
+            return null
+        }
+        return runWithReadAccess {
+            if (!virtualFile.isValid || virtualFile.isDirectory) {
+                return@runWithReadAccess null
+            }
+            val fileDocumentManager = FileDocumentManager.getInstance()
+            val document = fileDocumentManager.getCachedDocument(virtualFile) ?: return@runWithReadAccess null
+            OpenDocumentSnapshot(
+                isDirty = fileDocumentManager.isDocumentUnsaved(document),
+                bufferText = document.text,
+            )
+        }
+    }
+
+    private fun hasPendingDraftState(key: String): Boolean {
+        return session.draftFor(key) != null ||
+            committingKeys.contains(key) ||
+            session.pendingCommitFor(key) != null
     }
 
     // endregion
@@ -1078,7 +1654,12 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         val fileDocumentManager = FileDocumentManager.getInstance()
         val document = runWithReadAccess { fileDocumentManager.getDocument(file) } ?: return
         val draft = session.draftFor(key) ?: return
-        val capturedRevision = session.revisionFor(key)
+        val target = ActiveSaveCommit(
+            key = key,
+            resolved = resolved,
+            draft = draft,
+            capturedRevision = session.revisionFor(key),
+        )
         val capturedModificationStamp = runWithReadAccess { document.modificationStamp }
         val capturedBufferText = runWithReadAccess { document.text }
         if (!runWithReadAccess { fileDocumentManager.isDocumentUnsaved(document) }) {
@@ -1086,6 +1667,7 @@ class ReviewMarkerController(private val project: Project) : Disposable {
             refreshAllEditors()
         }
         committingKeys.add(key)
+        activeSaveCommits.add(target)
         val application = ApplicationManager.getApplication()
         application.executeOnPooledThread {
             val sourceText = try {
@@ -1098,17 +1680,17 @@ class ReviewMarkerController(private val project: Project) : Disposable {
             }
             if (sourceText == null) {
                 application.invokeLater {
-                    committingKeys.remove(key)
+                    endActiveSaveCommit(target)
                     if (disposed.get() || project.isDisposed) {
                         return@invokeLater
                     }
-                    settleCommitSourceUnavailable(document, key, capturedRevision)
+                    settleCommitSourceUnavailable(document, target)
                 }
                 return@executeOnPooledThread
             }
             application.invokeLater {
                 if (disposed.get() || project.isDisposed) {
-                    committingKeys.remove(key)
+                    endActiveSaveCommit(target)
                     return@invokeLater
                 }
                 val currentText = runWithReadAccess { document.text }
@@ -1116,6 +1698,7 @@ class ReviewMarkerController(private val project: Project) : Disposable {
                 val currentUnsaved = runWithReadAccess {
                     fileDocumentManager.isDocumentUnsaved(document)
                 }
+                val currentKey = target.key
                 val unchangedSinceCapture =
                     currentModificationStamp == capturedModificationStamp &&
                         currentText == capturedBufferText
@@ -1124,76 +1707,114 @@ class ReviewMarkerController(private val project: Project) : Disposable {
                     resolveDocumentState(currentUnsaved, currentText, sourceText) != DocumentState.CLEAN
                 ) {
                     session.setState(
-                        key,
-                        if (session.draftFor(key) != null) DocumentState.DIRTY else DocumentState.CLEAN,
+                        currentKey,
+                        if (session.draftFor(currentKey) != null) DocumentState.DIRTY else DocumentState.CLEAN,
                     )
-                    committingKeys.remove(key)
+                    endActiveSaveCommit(target)
                     refreshAllEditors()
                     scheduleReconcile(document)
+                    finishDeferredCloseCleanup(currentKey)
                     return@invokeLater
                 }
-                if (session.revisionFor(key) != capturedRevision) {
-                    session.discardDraft(key)
-                    session.setState(key, DocumentState.CLEAN)
-                    committingKeys.remove(key)
+                if (session.revisionFor(currentKey) != target.capturedRevision) {
+                    session.discardDraft(currentKey)
+                    session.setState(currentKey, DocumentState.CLEAN)
+                    endActiveSaveCommit(target)
                     refreshAllEditors()
                     scheduleReconcile(document)
+                    finishDeferredCloseCleanup(currentKey)
                     return@invokeLater
                 }
-                startCommitTransaction(resolved, key, draft, capturedRevision, sourceText)
+                startCommitTransaction(target, sourceText)
             }
         }
     }
 
+    private fun endActiveSaveCommit(target: ActiveSaveCommit) {
+        activeSaveCommits.remove(target)
+        committingKeys.remove(target.key)
+    }
+
     private fun startCommitTransaction(
-        resolved: ResolvedWorkspaceFile,
-        key: String,
-        draft: MarkDraft,
-        capturedRevision: Long,
+        target: ActiveSaveCommit,
         sourceText: String,
     ) {
         val application = ApplicationManager.getApplication()
         application.executeOnPooledThread {
             if (disposed.get() || project.isDisposed) {
-                application.invokeLater { committingKeys.remove(key) }
+                application.invokeLater { endActiveSaveCommit(target) }
                 return@executeOnPooledThread
             }
-            var revisionChanged = false
             val savedLines = splitSourceTextLines(sourceText)
-            val status = try {
-                store.ensureRootLoaded(resolved.rootDirectory)
-                store.updateFileMarks(resolved.rootDirectory, resolved.relativePath) { currentMarks ->
-                    if (disposed.get() || session.revisionFor(key) != capturedRevision) {
-                        revisionChanged = true
-                        return@updateFileMarks currentMarks
+            var finalStatus = MarksTransactionStatus.FAILED
+            var revisionChanged = false
+            for (attempt in 0 until 3) {
+                val barrier = target.renameBarrier
+                if (barrier != null) {
+                    try {
+                        barrier.join()
+                    } catch (_: Exception) {
+                        // Proceed even when the rename transaction failed; the store
+                        // transaction still targets the new path.
                     }
-                    mergeMarksOnSave(currentMarks, draft, savedLines)
                 }
-            } catch (error: Exception) {
-                log.warn(
-                    "Failed to commit review marks for ${resolved.relativePath}: ${describeError(error)}",
-                )
-                MarksTransactionStatus.FAILED
+                if (disposed.get() || project.isDisposed) {
+                    revisionChanged = true
+                    break
+                }
+                val attemptKey = target.key
+                val attemptResolved = target.resolved
+                var attemptTargetChanged = false
+                var attemptRevisionChanged = false
+                val attemptStatus = try {
+                    store.ensureRootLoaded(attemptResolved.rootDirectory)
+                    store.updateFileMarks(attemptResolved.rootDirectory, attemptResolved.relativePath) { currentMarks ->
+                        if (disposed.get() || project.isDisposed) {
+                            attemptRevisionChanged = true
+                            return@updateFileMarks currentMarks
+                        }
+                        if (target.key != attemptKey || target.resolved != attemptResolved) {
+                            attemptTargetChanged = true
+                            return@updateFileMarks currentMarks
+                        }
+                        if (session.revisionFor(attemptKey) != target.capturedRevision) {
+                            attemptRevisionChanged = true
+                            return@updateFileMarks currentMarks
+                        }
+                        mergeMarksOnSave(currentMarks, target.draft, savedLines)
+                    }
+                } catch (error: Exception) {
+                    log.warn(
+                        "Failed to commit review marks for ${attemptResolved.relativePath}: ${describeError(error)}",
+                    )
+                    MarksTransactionStatus.FAILED
+                }
+                if (attemptTargetChanged) {
+                    continue
+                }
+                finalStatus = attemptStatus
+                revisionChanged = attemptRevisionChanged
+                break
             }
             application.invokeLater {
-                committingKeys.remove(key)
+                endActiveSaveCommit(target)
                 if (disposed.get() || project.isDisposed) {
                     return@invokeLater
                 }
-                settleSaveCommit(resolved, key, draft, capturedRevision, status, revisionChanged, sourceText)
+                settleSaveCommit(target, finalStatus, revisionChanged, sourceText)
             }
         }
     }
 
     private fun settleSaveCommit(
-        resolved: ResolvedWorkspaceFile,
-        key: String,
-        draft: MarkDraft,
-        capturedRevision: Long,
+        target: ActiveSaveCommit,
         status: MarksTransactionStatus,
         revisionChanged: Boolean,
         sourceText: String,
     ) {
+        val key = target.key
+        val resolved = target.resolved
+        val capturedRevision = target.capturedRevision
         if (revisionChanged) {
             session.setState(
                 key,
@@ -1234,7 +1855,7 @@ class ReviewMarkerController(private val project: Project) : Disposable {
                     key,
                     resolved.rootDirectory,
                     resolved.relativePath,
-                    draft,
+                    target.draft,
                     savedLines,
                 )
                 schedulePendingCommitRetry(entry, COMMIT_RETRY_DELAYS_MILLISECONDS.first())
@@ -1261,10 +1882,10 @@ class ReviewMarkerController(private val project: Project) : Disposable {
 
     private fun settleCommitSourceUnavailable(
         document: Document,
-        key: String,
-        capturedRevision: Long,
+        target: ActiveSaveCommit,
     ) {
-        if (session.revisionFor(key) == capturedRevision) {
+        val key = target.key
+        if (session.revisionFor(key) == target.capturedRevision) {
             val documentStillUnsaved = FileDocumentManager.getInstance().isDocumentUnsaved(document)
             if (!documentStillUnsaved) {
                 session.discardDraft(key)
@@ -1450,6 +2071,21 @@ class ReviewMarkerController(private val project: Project) : Disposable {
         val endCharacter: Int,
     )
 
+    private data class OpenDocumentSnapshot(
+        val isDirty: Boolean,
+        val bufferText: String,
+    )
+
+    private class ActiveSaveCommit(
+        @Volatile var key: String,
+        @Volatile var resolved: ResolvedWorkspaceFile,
+        val draft: MarkDraft,
+        val capturedRevision: Long,
+    ) {
+        @Volatile
+        var renameBarrier: CompletableFuture<Unit>? = null
+    }
+
     private data class EditorRenderState(
         val marks: List<Mark>,
         val highlighters: List<RangeHighlighter>,
@@ -1488,8 +2124,20 @@ class ReviewMarkerController(private val project: Project) : Disposable {
 
     internal fun reconcileAppliedCountForTest(): Long = reconcileAppliedCount.get()
 
+    internal fun persistedMarksForTest(file: VirtualFile): List<Mark> {
+        val resolved = runWithReadAccess { resolver.resolve(file) } ?: return emptyList()
+        return store.getMarks(resolved.rootDirectory, resolved.relativePath)
+    }
+
+    internal fun refreshWorkspaceStateForTest() {
+        refreshWorkspaceState()
+    }
+
+    internal fun workspaceSweepCompletedCountForTest(): Long = workspaceSweepCompletedCount.get()
+
     companion object {
         private val COMMIT_RETRY_DELAYS_MILLISECONDS = longArrayOf(2_000L, 5_000L, 15_000L)
+        private const val DELETED_SOURCE_SETTLE_MILLISECONDS = 150L
 
         fun getInstance(project: Project): ReviewMarkerController = project.service()
     }

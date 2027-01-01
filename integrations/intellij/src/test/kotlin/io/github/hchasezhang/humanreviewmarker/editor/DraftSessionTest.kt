@@ -339,6 +339,97 @@ class DraftSessionTest {
         assertTrue(normalizeMarks(draftAfterUndo.marks, listOf("abc")).isEmpty())
     }
 
+    @Test
+    fun `migrateRenamedPaths moves drafts states revisions and pending commits for nested paths`() {
+        val session = DraftSession()
+        val absoluteRoot = rootDirectory.toAbsolutePath()
+        val renamedRelative = "src/sub/demo.ts"
+        val siblingRelative = "src2/other.ts"
+        val oldKey = absoluteRoot.resolve(renamedRelative).normalize().toString()
+        val siblingKey = absoluteRoot.resolve(siblingRelative).normalize().toString()
+        val newKey = absoluteRoot.resolve("lib/sub/demo.ts").normalize().toString()
+        val lines = listOf("alpha", "beta")
+        val renamedDraft = session.applyInitialDraft(oldKey, emptyList(), lines, null) {
+            listOf(createMark("m1", 1, 1, lines))
+        }
+        session.setState(oldKey, DocumentState.DIRTY)
+        session.applyInitialDraft(siblingKey, emptyList(), lines, null) {
+            listOf(createMark("m2", 0, 0, lines))
+        }
+        session.setState(siblingKey, DocumentState.DIRTY)
+        val siblingRevision = session.revisionFor(siblingKey)
+        val pendingEntry = session.enqueuePendingCommit(
+            oldKey,
+            absoluteRoot,
+            renamedRelative,
+            renamedDraft,
+            lines,
+        ).apply { retryCount = 2 }
+
+        val migrations = session.migrateRenamedPaths(
+            DraftPathRename(
+                oldRootDirectory = absoluteRoot,
+                oldRelativePath = "src",
+                newRootDirectory = absoluteRoot,
+                newRelativePath = "lib",
+            ),
+        )
+
+        assertNull(session.draftFor(oldKey))
+        assertNull(session.stateFor(oldKey))
+        assertEquals(0L, session.revisionFor(oldKey))
+        assertNull(session.pendingCommitFor(oldKey))
+        assertEquals(renamedDraft, session.draftFor(newKey))
+        assertEquals(DocumentState.DIRTY, session.stateFor(newKey))
+        assertTrue(session.revisionFor(newKey) > 0L)
+        val migratedPending = session.pendingCommitFor(newKey)
+        assertNotNull(migratedPending)
+        assertEquals(absoluteRoot, migratedPending!!.rootDirectory)
+        assertEquals("lib/sub/demo.ts", migratedPending.relativePath)
+        assertEquals(renamedDraft, migratedPending.draft)
+        assertEquals(2, migratedPending.retryCount)
+        assertEquals(1, migrations.size)
+        assertEquals(oldKey, migrations.single().previousKey)
+        assertSame(migratedPending, migrations.single().newEntry)
+        assertNull(migrations.single().displacedKey)
+        assertSame(pendingEntry.draft, migratedPending.draft)
+        assertEquals(siblingRevision, session.revisionFor(siblingKey))
+        assertNotNull(session.draftFor(siblingKey))
+    }
+
+    @Test
+    fun `migrateRenamedPaths redirects pending commits across content roots`() {
+        val session = DraftSession()
+        val oldRoot = Paths.get("root-a").toAbsolutePath()
+        val newRoot = Paths.get("root-b").toAbsolutePath()
+        val oldKey = oldRoot.resolve("src/demo.ts").normalize().toString()
+        val lines = listOf("alpha")
+        val draft = session.applyInitialDraft(oldKey, emptyList(), lines, null) {
+            listOf(createMark("m1", 0, 0, lines))
+        }
+        session.setState(oldKey, DocumentState.DIRTY)
+        session.enqueuePendingCommit(oldKey, oldRoot, "src/demo.ts", draft, lines)
+
+        val migrations = session.migrateRenamedPaths(
+            DraftPathRename(
+                oldRootDirectory = oldRoot,
+                oldRelativePath = "src/demo.ts",
+                newRootDirectory = newRoot,
+                newRelativePath = "moved/demo.ts",
+            ),
+        )
+
+        val newKey = newRoot.resolve("moved/demo.ts").normalize().toString()
+        assertNull(session.draftFor(oldKey))
+        assertEquals(draft, session.draftFor(newKey))
+        assertNull(session.pendingCommitFor(oldKey))
+        val migratedPending = session.pendingCommitFor(newKey)
+        assertNotNull(migratedPending)
+        assertEquals(newRoot, migratedPending!!.rootDirectory)
+        assertEquals("moved/demo.ts", migratedPending.relativePath)
+        assertSame(migratedPending, migrations.single().newEntry)
+    }
+
     private fun workspaceKey(): String = "workspace/src/demo.ts"
 
     private fun createMark(

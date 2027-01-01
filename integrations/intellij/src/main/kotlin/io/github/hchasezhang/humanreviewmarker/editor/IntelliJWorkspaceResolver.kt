@@ -24,13 +24,22 @@ class IntelliJWorkspaceResolver(private val project: Project) {
         if (!virtualFile.isValid || virtualFile.isDirectory) {
             return null
         }
+        return resolvePath(virtualFile.path)
+    }
+
+    /**
+     * Resolves an absolute path string (which may refer to a missing file or a
+     * directory, as in VFS event notifications) to its owning content root and
+     * workspace-relative POSIX path.
+     */
+    fun resolvePath(rawPath: String): ResolvedWorkspaceFile? {
         val contentRoots = ProjectRootManager.getInstance(project).contentRoots
             .filter { it.isValid && it.isDirectory }
         if (contentRoots.isEmpty()) {
             return null
         }
         val rootPaths = contentRoots.map { normalizeAbsolutePathForMatching(it.path) }
-        val location = resolveWorkspaceFileLocation(virtualFile.path, rootPaths) ?: return null
+        val location = resolveWorkspaceFileLocation(rawPath, rootPaths) ?: return null
         val rootVirtualFile = contentRoots.firstOrNull {
             normalizeAbsolutePathForMatching(it.path) == location.owningRootPath
         } ?: return null
