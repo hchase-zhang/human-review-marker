@@ -15,10 +15,13 @@ import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.openapi.roots.ProjectRootManager
 import com.intellij.openapi.util.Disposer
+import com.intellij.openapi.util.io.FileAttributes
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VfsUtil
 import com.intellij.openapi.vfs.VirtualFile
 import com.intellij.openapi.vfs.newvfs.RefreshQueue
+import com.intellij.openapi.vfs.newvfs.events.VFileCreateEvent
+import com.intellij.openapi.vfs.newvfs.events.VFileDeleteEvent
 import com.intellij.openapi.vfs.newvfs.events.VFileEvent
 import com.intellij.openapi.vfs.newvfs.events.VFilePropertyChangeEvent
 import com.intellij.testFramework.PlatformTestUtil
@@ -939,6 +942,119 @@ class ReviewMarkerControllerPlatformTest : BasePlatformTestCase() {
             assertNull(readMarksFileAt(context.isolatedRoot).files[oldRelative])
             assertNull(context.controller.stateForKeyForTest(oldKey))
             assertTrue(renamedFile.isValid)
+        }
+    }
+
+    fun testVfsCreateEventAfterAtomicReplacementPrunesStaleMarksWithoutFocusChange() {
+        withIsolatedController("create-event-prune") { context ->
+            val sourceRelative = "src/atomic-create.ts"
+            val originalText = "alpha\nbeta\n"
+            writeIsolatedSource(context.isolatedRoot, sourceRelative, originalText)
+            writeIsolatedMarks(
+                context.isolatedRoot,
+                mapOf(
+                    sourceRelative to FileMarks(
+                        listOf(
+                            createMark("keep", 0, 0, splitSourceTextLines(originalText)),
+                            createMark("remove", 1, 1, splitSourceTextLines(originalText)),
+                        ),
+                    ),
+                ),
+            )
+            awaitInitialWorkspaceSweep(context.controller)
+            context.store.ensureRootLoaded(context.isolatedRoot)
+
+            writeIsolatedSource(context.isolatedRoot, sourceRelative, "alpha\nchanged\n")
+            val sourceFile = refreshLocalPath(context.isolatedRoot.resolve(sourceRelative))
+            runWriteAction { sourceFile.refresh(false, false, null) }
+            val parentVirtualFile = requireNotNull(sourceFile.parent)
+            val createEvent = VFileCreateEvent(
+                VFileEvent.REFRESH_REQUESTOR,
+                parentVirtualFile,
+                sourceFile.name,
+                false,
+                FileAttributes(false, true, false, false, 0L, 0L, false),
+                null,
+                emptyArray(),
+            )
+            context.controller.dispatchVfsEventForTest(createEvent)
+
+            waitFor {
+                readMarksFileAt(context.isolatedRoot).files[sourceRelative]?.marks?.map { it.id } ==
+                    listOf("keep")
+            }
+        }
+    }
+
+    fun testReappearingSourceDuringDeleteDelayPrunesInsteadOfSkipping() {
+        withIsolatedController("delete-delay-recreate") { context ->
+            val sourceRelative = "src/delete-recreate.ts"
+            val originalText = "alpha\nbeta\n"
+            writeIsolatedSource(context.isolatedRoot, sourceRelative, originalText)
+            writeIsolatedMarks(
+                context.isolatedRoot,
+                mapOf(
+                    sourceRelative to FileMarks(
+                        listOf(
+                            createMark("keep", 0, 0, splitSourceTextLines(originalText)),
+                            createMark("remove", 1, 1, splitSourceTextLines(originalText)),
+                        ),
+                    ),
+                ),
+            )
+            awaitInitialWorkspaceSweep(context.controller)
+            context.store.ensureRootLoaded(context.isolatedRoot)
+            val sourceFile = refreshLocalPath(context.isolatedRoot.resolve(sourceRelative))
+
+            writeIsolatedSource(context.isolatedRoot, sourceRelative, "alpha\nchanged\n")
+            runWriteAction { sourceFile.refresh(false, false, null) }
+            context.controller.dispatchVfsEventForTest(
+                VFileDeleteEvent(VFileEvent.REFRESH_REQUESTOR, sourceFile),
+            )
+
+            waitFor(timeoutSeconds = 10) {
+                readMarksFileAt(context.isolatedRoot).files[sourceRelative]?.marks?.map { it.id } ==
+                    listOf("keep")
+            }
+        }
+    }
+
+    fun testExternalRefreshRenameReplacementPrunesTargetSourceWithoutFocusChange() {
+        withIsolatedController("refresh-move-prune") { context ->
+            val sourceRelative = "src/atomic-rename.ts"
+            val originalText = "alpha\nbeta\n"
+            writeIsolatedSource(context.isolatedRoot, sourceRelative, originalText)
+            writeIsolatedMarks(
+                context.isolatedRoot,
+                mapOf(
+                    sourceRelative to FileMarks(
+                        listOf(
+                            createMark("keep", 0, 0, splitSourceTextLines(originalText)),
+                            createMark("remove", 1, 1, splitSourceTextLines(originalText)),
+                        ),
+                    ),
+                ),
+            )
+            awaitInitialWorkspaceSweep(context.controller)
+            context.store.ensureRootLoaded(context.isolatedRoot)
+
+            writeIsolatedSource(context.isolatedRoot, sourceRelative, "alpha\nchanged\n")
+            val targetFile = refreshLocalPath(context.isolatedRoot.resolve(sourceRelative))
+            runWriteAction { targetFile.refresh(false, false, null) }
+            val renameEvent = VFilePropertyChangeEvent(
+                VFileEvent.REFRESH_REQUESTOR,
+                targetFile,
+                "name",
+                "atomic-rename.ts.tmp",
+                "atomic-rename.ts",
+            )
+            context.controller.dispatchVfsEventForTest(renameEvent)
+
+            waitFor {
+                val files = readMarksFileAt(context.isolatedRoot).files
+                files[sourceRelative]?.marks?.map { it.id } == listOf("keep") &&
+                    files.keys.none { it.endsWith(".tmp") }
+            }
         }
     }
 

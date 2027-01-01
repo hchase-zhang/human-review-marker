@@ -811,7 +811,7 @@ class ReviewMarkerController @JvmOverloads constructor(
                     scheduleSourcePruneForPath(event.path)
                 }
             }
-            is VFileCreateEvent -> scheduleStorageReloadForPath(event.path)
+            is VFileCreateEvent -> scheduleSourcePruneForPath(event.path)
             is VFileDeleteEvent -> scheduleDeleteEventForPath(event.path)
             is VFilePropertyChangeEvent -> {
                 if (event.isRename) {
@@ -926,6 +926,17 @@ class ReviewMarkerController @JvmOverloads constructor(
                 if (requireMissing) {
                     val sourcePath = resolved.rootDirectory.resolve(resolved.relativePath)
                     if (Files.exists(sourcePath)) {
+                        val removedCount = pruneStaleMarksForSource(
+                            resolved.rootDirectory,
+                            resolved.relativePath,
+                        )
+                        if (removedCount > 0) {
+                            application.invokeLater {
+                                if (!disposed.get() && !project.isDisposed) {
+                                    refreshAllEditors()
+                                }
+                            }
+                        }
                         return
                     }
                 }
@@ -980,14 +991,15 @@ class ReviewMarkerController @JvmOverloads constructor(
             return
         }
         if (fromRefresh) {
-            val previousResolved = oldResolved ?: return
-            if (isMarksStoragePath(previousResolved.relativePath)) {
-                return
+            if (oldResolved != null && !isMarksStoragePath(oldResolved.relativePath)) {
+                pendingDeleteTasks.remove(
+                    absolutePathKey(oldResolved.rootDirectory, oldResolved.relativePath),
+                )?.let { task -> alarm.cancelRequest(task) }
+                scheduleSourceDeletionCleanup(oldResolved, requireMissing = false)
             }
-            pendingDeleteTasks.remove(
-                absolutePathKey(previousResolved.rootDirectory, previousResolved.relativePath),
-            )?.let { task -> alarm.cancelRequest(task) }
-            scheduleSourceDeletionCleanup(previousResolved, requireMissing = false)
+            if (newResolved != null && !isMarksStoragePath(newResolved.relativePath)) {
+                scheduleSourcePruneForPath(newPath)
+            }
             return
         }
         if (oldResolved != null && newResolved == null) {
@@ -2418,6 +2430,10 @@ class ReviewMarkerController @JvmOverloads constructor(
 
     internal fun handlePathRenameForTest(oldPath: String, newPath: String, fromRefresh: Boolean) {
         handlePathRename(oldPath, newPath, fromRefresh)
+    }
+
+    internal fun dispatchVfsEventForTest(event: VFileEvent) {
+        dispatchVfsEvent(event)
     }
 
     internal fun sessionDraftCountForTest(): Int {
