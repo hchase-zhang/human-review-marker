@@ -54,4 +54,62 @@ class PathsTest {
             resolveWorkspaceFileLocation("/repo/src/a.ts", listOf("/")),
         )
     }
+
+    @Test
+    fun `normalizes dot and inner dot dot segments before computing relative keys`() {
+        assertEquals(
+            WorkspaceFileLocation("/repo", "src/a.ts"),
+            resolveWorkspaceFileLocation("/repo/./src/../src/a.ts", listOf("/repo")),
+        )
+        assertEquals(
+            WorkspaceFileLocation("/repo", "a.ts"),
+            resolveWorkspaceFileLocation("/repo/sub/../a.ts", listOf("/repo")),
+        )
+    }
+
+    @Test
+    fun `rejects paths escaping the root through dot dot segments`() {
+        assertNull(resolveWorkspaceFileLocation("/repo/sub/../../outside.ts", listOf("/repo")))
+        assertNull(resolveWorkspaceFileLocation("/repo/../outside.ts", listOf("/repo")))
+        assertNull(resolveWorkspaceFileLocation("/repo", listOf("/repo")))
+    }
+
+    @Test
+    fun `matches Windows drive roots ignoring case while preserving relative path casing`() {
+        assertEquals(
+            WorkspaceFileLocation("d:/repo", "Src/A.ts"),
+            resolveWorkspaceFileLocation("D:\\Repo\\Src\\A.ts", listOf("d:\\repo\\")),
+        )
+        assertEquals(
+            WorkspaceFileLocation("D:/Repo", "Src/A.ts"),
+            resolveWorkspaceFileLocation("d:/repo/src/../Src/A.ts", listOf("D:/Repo")),
+        )
+        assertNull(resolveWorkspaceFileLocation("D:/repo2/a.ts", listOf("d:/repo")))
+        assertNull(resolveWorkspaceFileLocation("d:/other/a.ts", listOf("D:/repo")))
+        assertNull(resolveWorkspaceFileLocation("/repo2/a.ts", listOf("/REPO")))
+    }
+
+    @Test
+    fun `preserves UNC prefixes and resolves UNC root files`() {
+        assertEquals("//server/share/repo", normalizeAbsolutePathForMatching("//server//share\\repo\\"))
+        assertEquals("//server/share/repo", normalizeAbsolutePathForMatching("//server/share/../repo"))
+        assertEquals(
+            WorkspaceFileLocation("//server/share/repo", "Src/A.ts"),
+            resolveWorkspaceFileLocation("//server/share/repo/./src/../Src/A.ts", listOf("//server/share/repo")),
+        )
+        assertEquals(
+            WorkspaceFileLocation("//SERVER/share/REPO", "src/a.ts"),
+            resolveWorkspaceFileLocation("//server/share/repo/src/a.ts", listOf("//SERVER/share/REPO")),
+        )
+    }
+
+    @Test
+    fun `preserves Windows drive root slash and resolves files directly under drive root`() {
+        assertEquals("D:/", normalizeAbsolutePathForMatching("D:\\"))
+        assertEquals("D:/", normalizeAbsolutePathForMatching("D:/"))
+        assertEquals(
+            WorkspaceFileLocation("D:/", "src/a.ts"),
+            resolveWorkspaceFileLocation("D:/src/a.ts", listOf("D:\\")),
+        )
+    }
 }
