@@ -8,15 +8,39 @@
             <li>Mark lines as reviewed so you can see what still needs a human read.</li>
             <li>Keep review progress attached to the right lines when code changes.</li>
         </ul>
-        <p>This is an early preview build. Editor integration is coming in a future release.</p>
     ]]></description>
     <depends>com.intellij.modules.platform</depends>
     <idea-version since-build="242"/>
     <actions>
-        <action id="HumanReviewMarker.Preview"
-                class="io.github.hchasezhang.humanreviewmarker.HumanReviewMarkerAction"
-                text="Human Review Marker Preview">
-            <add-to-group group-id="ToolsMenu" anchor="last"/>
+        <action id="HumanReviewMarker.MarkAsReviewed"
+                class="io.github.hchasezhang.humanreviewmarker.editor.MarkAsReviewedAction"
+                text="Mark as Reviewed">
+            <add-to-group group-id="EditorPopupMenu" anchor="first"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="control alt R"/>
+            <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt R"/>
+        </action>
+        <action id="HumanReviewMarker.MarkAsQuestion"
+                class="io.github.hchasezhang.humanreviewmarker.editor.MarkAsQuestionAction"
+                text="Mark as Question">
+            <add-to-group group-id="EditorPopupMenu" anchor="first"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="control alt Q"/>
+            <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt Q"/>
+        </action>
+        <action id="HumanReviewMarker.ClearMarksInSelection"
+                class="io.github.hchasezhang.humanreviewmarker.editor.ClearMarksInSelectionAction"
+                text="Clear Marks in Selection">
+            <add-to-group group-id="EditorPopupMenu" anchor="first"/>
+            <keyboard-shortcut keymap="$default" first-keystroke="control alt U"/>
+            <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt U"/>
+        </action>
+        <action id="HumanReviewMarker.ClearAllMarksInFile"
+                class="io.github.hchasezhang.humanreviewmarker.editor.ClearAllMarksInFileAction"
+                text="Clear All Marks in File">
+            <add-to-group group-id="EditorPopupMenu" anchor="first"/>
         </action>
     </actions>
+    <extensions defaultExtensionNs="com.intellij">
+        <projectService serviceImplementation="io.github.hchasezhang.humanreviewmarker.editor.ReviewMarkerController"/>
+        <postStartupActivity implementation="io.github.hchasezhang.humanreviewmarker.editor.ReviewMarkerStartupActivity"/>
+    </extensions>
 </idea-plugin>

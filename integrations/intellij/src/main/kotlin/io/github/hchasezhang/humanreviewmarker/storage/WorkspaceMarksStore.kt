@@ -47,8 +47,14 @@ class WorkspaceMarksStore(
     private val rootKeys = ConcurrentHashMap<String, String>()
     private val storeLock = Any()
 
+    @Volatile
+    private var disposed = false
+
     fun ensureRootLoaded(rootDirectory: Path) {
         synchronized(storeLock) {
+            if (disposed) {
+                return
+            }
             loadedEntryLocked(rootDirectory)
         }
     }
@@ -74,6 +80,9 @@ class WorkspaceMarksStore(
      */
     fun reloadRoot(rootDirectory: Path): Boolean {
         synchronized(storeLock) {
+            if (disposed) {
+                return false
+            }
             val entry = loadedEntryLocked(rootDirectory)
             return entry.persistence.reloadIfExternallyChanged()
         }
@@ -90,6 +99,9 @@ class WorkspaceMarksStore(
         mutate: (List<Mark>) -> List<Mark>,
     ): MarksTransactionStatus {
         synchronized(storeLock) {
+            if (disposed) {
+                return MarksTransactionStatus.FAILED
+            }
             val entry = loadedEntryLocked(rootDirectory)
             return entry.persistence.runTransaction { current ->
                 val currentMarks = current.files[relativePath]?.marks ?: emptyList()
@@ -119,6 +131,9 @@ class WorkspaceMarksStore(
         relativePaths: List<String>,
     ): MarksDeletionResult {
         synchronized(storeLock) {
+            if (disposed) {
+                return MarksDeletionResult(MarksTransactionStatus.FAILED, 0)
+            }
             val entry = loadedEntryLocked(rootDirectory)
             var removedMarks = 0
             val status = entry.persistence.runTransaction { current ->
@@ -140,6 +155,9 @@ class WorkspaceMarksStore(
      */
     fun renamePaths(renames: List<PathRename>) {
         synchronized(storeLock) {
+            if (disposed) {
+                return
+            }
             for (rename in renames) {
                 migrateSingleRename(rename)
             }
@@ -148,6 +166,9 @@ class WorkspaceMarksStore(
 
     fun removeRoots(rootDirectories: List<Path>) {
         synchronized(storeLock) {
+            if (disposed) {
+                return
+            }
             for (rootDirectory in rootDirectories) {
                 val rootKey = cachedRootKey(rootDirectory)
                 val entry = entries.remove(rootKey) ?: continue
@@ -160,6 +181,7 @@ class WorkspaceMarksStore(
 
     fun dispose() {
         synchronized(storeLock) {
+            disposed = true
             for (entry in entries.values) {
                 entry.disposed = true
                 entry.persistence.dispose()
@@ -223,6 +245,9 @@ class WorkspaceMarksStore(
     }
 
     private fun findLoadedEntry(rootDirectory: Path): RootEntry? {
+        if (disposed) {
+            return null
+        }
         val entry = entries[cachedRootKey(rootDirectory)]
         return entry?.takeIf { it.loaded && !it.disposed }
     }
