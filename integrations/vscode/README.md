@@ -14,8 +14,8 @@ honest.
 
 **Seamless across IDEs, with real-time sync.** Install Human Review Marker in
 multiple supported IDEs and open the same workspace — review marks sync in real
-time. Start reviewing in VS Code, then continue in Cursor — your review progress
-follows you seamlessly.
+time. Start reviewing in VS Code, then continue on IntelliJ Platform — your
+review progress follows you seamlessly.
 
 - **Two review states**: Reviewed (green) and Question (amber), with line highlights, gutter icons, and overview ruler marks.
 - **Honest progress**: editing a marked line immediately removes its mark; adding or removing lines above or below only shifts it.
@@ -36,8 +36,9 @@ follows you seamlessly.
 
 Marking with the other state replaces the original state; adjacent marks of
 the same state stay independent, and partial clears are cropped or split
-automatically. Shortcuts require a text selection and can be customized by
-searching for `reviewMarker` in **Keyboard Shortcuts**.
+automatically. Selection commands require a text selection; **Clear All Marks
+in File** works without one. Shortcuts can be customized by searching for
+`reviewMarker` in **Keyboard Shortcuts**.
 
 ## Supported IDEs and Roadmap
 
@@ -67,7 +68,7 @@ get seamless interoperability and automatic review-mark sync.
 
 AI 写代码越来越快，推送前的认真审阅也因此更加重要。Human Review Marker 帮你亲手梳理代码、标出已经读过的行；代码一旦改动，受影响的标记就会自动消失，让审阅进度始终清晰、诚实。
 
-**跨 IDE 无缝衔接，标记实时同步。** 在多个支持的 IDE 中安装 Human Review Marker 并打开同一工作区，审阅标记即可实时同步。在 VS Code 审阅到一半，切到 Cursor 接着看，审阅进度无缝跟随。
+**跨 IDE 无缝衔接，标记实时同步。** 在多个支持的 IDE 中安装 Human Review Marker 并打开同一工作区，审阅标记即可实时同步。在 VS Code 审阅到一半，切到 IntelliJ 平台接着看，审阅进度无缝跟随。
 
 - **两种标记状态**：Reviewed（已读，绿色）和 Question（有疑问，琥珀色），支持整行高亮、行号槽图标和滚动条标尺标记。
 - **进度诚实可靠**：编辑已标记的行会立即移除该处标记；在上方或下方增删行只会让标记随之平移。
@@ -86,7 +87,7 @@ AI 写代码越来越快，推送前的认真审阅也因此更加重要。Human
 | **Human Review Marker: Clear Marks in Selection** | `Ctrl+Alt+U`（macOS 为 `Cmd+Alt+U`） | 清除选中行上的标记 |
 | **Human Review Marker: Clear All Marks in File** | — | 清除当前文件的全部标记 |
 
-用另一种状态标记会覆盖原状态；相邻的同状态标记保持独立，部分清除时会自动裁剪或拆分。快捷键需在有文本选区时生效，可在 **Keyboard Shortcuts** 中搜索 `reviewMarker` 自定义。
+用另一种状态标记会覆盖原状态；相邻的同状态标记保持独立，部分清除时会自动裁剪或拆分。选区命令需要文本选区，**Clear All Marks in File** 无需选区。可在 **Keyboard Shortcuts** 中搜索 `reviewMarker` 自定义快捷键。
 
 ## 支持的 IDE 与规划
 
