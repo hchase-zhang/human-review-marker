@@ -15,6 +15,7 @@ out/
 **/.gradle/
 integrations/intellij/build/
 integrations/intellij/.intellijPlatform/
+integrations/intellij/.kotlin/
 *.vsix
 *.tsbuildinfo
 .eslintcache

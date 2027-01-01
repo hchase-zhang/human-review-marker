@@ -7,6 +7,7 @@ import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
 import com.intellij.openapi.editor.EditorFactory
+import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.TextEditor
@@ -765,6 +766,37 @@ class ReviewMarkerControllerIsolatedProjectTest : HeavyPlatformTestCase() {
         PlatformTestUtil.dispatchAllEventsInIdeEventQueue()
         if (!condition()) {
             throw AssertionError("Condition was not satisfied within ${timeoutMillis}ms")
+        }
+    }
+
+    fun testDisposeRemovesPluginHighlightersWhileProjectRemainsOpen() {
+        withIsolatedController("dispose-highlighters") { context ->
+            val sourceRelative = "src/dispose-render.ts"
+            val initialText = "alpha\nbeta\n"
+            writeIsolatedSource(context.isolatedRoot, sourceRelative, initialText)
+            writeIsolatedMarks(
+                context.isolatedRoot,
+                mapOf(
+                    sourceRelative to FileMarks(
+                        listOf(createMark("m1", 0, 0, splitSourceTextLines(initialText))),
+                    ),
+                ),
+            )
+            val opened = openIsolatedEditor(context, sourceRelative)
+            fun pluginHighlighterCount(): Int {
+                return opened.editor.markupModel.allHighlighters.count { highlighter ->
+                    highlighter.layer == HighlighterLayer.ADDITIONAL_SYNTAX &&
+                        highlighter.gutterIconRenderer != null &&
+                        highlighter.isValid
+                }
+            }
+            waitFor { pluginHighlighterCount() > 0 }
+
+            ApplicationManager.getApplication().executeOnPooledThread {
+                context.controller.dispose()
+            }
+            waitFor { pluginHighlighterCount() == 0 }
+            assertFalse(context.isolatedProject.isDisposed)
         }
     }
 

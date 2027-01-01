@@ -1,5 +1,9 @@
 package io.github.hchasezhang.humanreviewmarker.editor
 
+import com.intellij.openapi.actionSystem.AnActionEvent
+import com.intellij.openapi.actionSystem.CommonDataKeys
+import com.intellij.openapi.actionSystem.DataContext
+import com.intellij.openapi.actionSystem.Presentation
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.command.CommandProcessor
 import com.intellij.openapi.editor.Editor
@@ -7,6 +11,7 @@ import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.module.ModuleManager
+import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.roots.ModuleRootModificationUtil
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.SavingRequestor
@@ -17,6 +22,7 @@ import com.intellij.openapi.vfs.newvfs.events.VFileContentChangeEvent
 import com.intellij.openapi.vfs.newvfs.events.VFileDeleteEvent
 import com.intellij.openapi.vfs.newvfs.events.VFileEvent
 import com.intellij.openapi.vfs.newvfs.events.VFilePropertyChangeEvent
+import com.intellij.testFramework.LightVirtualFile
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import io.github.hchasezhang.humanreviewmarker.core.DocumentState
@@ -655,6 +661,64 @@ class ReviewMarkerControllerPlatformTest : BasePlatformTestCase() {
         } finally {
             Files.deleteIfExists(outsidePath)
         }
+    }
+
+    fun testActionsAreDumbAwareAndFilterNonLocalOrStorageTargets() {
+        val markReviewed = MarkAsReviewedAction()
+        val markQuestion = MarkAsQuestionAction()
+        val clearSelection = ClearMarksInSelectionAction()
+        val clearAll = ClearAllMarksInFileAction()
+        val allActions = listOf(markReviewed, markQuestion, clearSelection, clearAll)
+        assertTrue(allActions.all { it is DumbAware })
+
+        writeSourceFile("src/action-target.ts", "alpha\nbeta\n")
+        val localFile = refreshLocalPath(rootDirectory.resolve("src/action-target.ts"))
+        myFixture.openFileInEditor(localFile)
+        val editor = myFixture.editor
+        selectLines(editor, 0, 0)
+
+        assertTrue(actionPresentationEnabled(markReviewed, editor, localFile))
+        assertTrue(actionPresentationEnabled(clearAll, editor, localFile))
+
+        editor.selectionModel.removeSelection()
+        assertFalse(actionPresentationEnabled(markReviewed, editor, localFile))
+        assertFalse(actionPresentationEnabled(markQuestion, editor, localFile))
+        assertFalse(actionPresentationEnabled(clearSelection, editor, localFile))
+        assertTrue(actionPresentationEnabled(clearAll, editor, localFile))
+        selectLines(editor, 0, 0)
+
+        val nonLocalVirtualFile = LightVirtualFile("scratch.ts", "scratch content")
+        assertTrue(allActions.none { action -> actionPresentationEnabled(action, editor, nonLocalVirtualFile) })
+        assertFalse(isMarkableSourceFile(null))
+
+        writeMarksFile(emptyMap())
+        val storageFile = refreshLocalPath(rootDirectory.resolve(".human-review-marker/marks.json"))
+        assertTrue(allActions.none { action -> actionPresentationEnabled(action, editor, storageFile) })
+        val rootDirectoryFile = refreshLocalPath(rootDirectory)
+        assertTrue(allActions.none { action -> actionPresentationEnabled(action, editor, rootDirectoryFile) })
+        assertTrue(allActions.none { action -> actionPresentationEnabled(action, null, localFile) })
+    }
+
+    private fun actionPresentationEnabled(
+        action: com.intellij.openapi.actionSystem.AnAction,
+        editor: Editor?,
+        file: VirtualFile?,
+    ): Boolean {
+        val dataContext = DataContext { dataId ->
+            when (dataId) {
+                CommonDataKeys.EDITOR.name -> editor
+                CommonDataKeys.VIRTUAL_FILE.name -> file
+                CommonDataKeys.PROJECT.name -> project
+                else -> null
+            }
+        }
+        val event = AnActionEvent.createFromDataContext(
+            "EditorPopupMenu",
+            Presentation(),
+            dataContext,
+        )
+        action.update(event)
+        return event.presentation.isEnabledAndVisible
     }
 
     private fun waitForDocumentState(

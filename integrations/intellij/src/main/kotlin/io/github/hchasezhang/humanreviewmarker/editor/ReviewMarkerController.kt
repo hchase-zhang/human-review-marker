@@ -168,7 +168,10 @@ class ReviewMarkerController @JvmOverloads constructor(
         session.clear()
         store.onBackgroundCacheUpdated = {}
         store.dispose()
-        editorStates.clear()
+        runOnEdt {
+            editorStates.keys.toList().forEach { editor -> clearEditorHighlighters(editor) }
+            editorStates.clear()
+        }
         pendingPreChanges.clear()
         deferredCloseDocuments.clear()
         pendingDeleteTasks.clear()

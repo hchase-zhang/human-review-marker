@@ -53,6 +53,6 @@ tasks.test {
 }
 
 intellijPlatform {
-    // The placeholder has no forms or nullability annotations to instrument.
+    // Pure Kotlin sources have no GUI forms or field annotations that require bytecode instrumentation.
     instrumentCode = false
 }
