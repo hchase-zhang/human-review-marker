@@ -316,6 +316,250 @@
       "expected": {
         "content": "{\n  \"version\": 1,\n  \"files\": {\n    \"src/中文/😀.ts\": {\n      \"marks\": [\n        {\n          \"id\": \"id-中文-\\\"引号\\\"-\\\\-/-😀-\\t-\\n-\\u0001-\",\n          \"startLine\": 0,\n          \"endLine\": 0,\n          \"state\": \"reviewed\",\n          \"textHash\": \"sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb\",\n          \"markedAt\": \"2026-10-24T10:00:00Z\"\n        }\n      ]\n    }\n  }\n}\n"
       }
+    },
+    {
+      "name": "rejects plus-prefixed version number in JSON",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":+1,\"files\":{}}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "rejects leading zero version number in JSON",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":01,\"files\":{}}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "rejects trailing decimal point in JSON number",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1.,\"files\":{}}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "rejects exponent without digits in JSON number",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1e,\"files\":{}}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "rejects trailing comma in JSON object",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":{},}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "rejects leading zero mark line number in JSON",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":{\"a.ts\":{\"marks\":[{\"id\":\"m\",\"startLine\":01,\"endLine\":1,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-10-24T10:00:00Z\"}]}}}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "rejects trailing decimal point mark line number in JSON",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":{\"a.ts\":{\"marks\":[{\"id\":\"m\",\"startLine\":1.,\"endLine\":1,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-10-24T10:00:00Z\"}]}}}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "rejects raw tab control character in JSON string",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":{\"a.ts\":{\"marks\":[{\"id\":\"x\ty\",\"startLine\":0,\"endLine\":0,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-10-24T10:00:00Z\"}]}}}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "rejects raw newline control character in JSON string",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":{\"a.ts\":{\"marks\":[{\"id\":\"x\ny\",\"startLine\":0,\"endLine\":0,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-10-24T10:00:00Z\"}]}}}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "rejects non-standard backslash escape in JSON string",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":{\"a.ts\":{\"marks\":[{\"id\":\"x\\qy\",\"startLine\":0,\"endLine\":0,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-10-24T10:00:00Z\"}]}}}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "rejects leading BOM before JSON object",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "﻿{\"version\":1,\"files\":{}}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "rejects vertical tab whitespace in JSON",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\u000b\"files\":{}}"
+      },
+      "expected": {
+        "ok": false
+      }
+    },
+    {
+      "name": "accepts integral floating point version 1.0",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1.0,\"files\":{}}"
+      },
+      "expected": {
+        "ok": true,
+        "file": {
+          "version": 1,
+          "files": {}
+        }
+      }
+    },
+    {
+      "name": "accepts exponent integer version 1e0",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1e0,\"files\":{}}"
+      },
+      "expected": {
+        "ok": true,
+        "file": {
+          "version": 1,
+          "files": {}
+        }
+      }
+    },
+    {
+      "name": "parses escaped lone high surrogate in mark id",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":{\"a.ts\":{\"marks\":[{\"id\":\"\\ud800\",\"startLine\":0,\"endLine\":0,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-10-24T10:00:00Z\"}]}}}"
+      },
+      "expected": {
+        "ok": true,
+        "file": {
+          "version": 1,
+          "files": {
+            "a.ts": {
+              "marks": [
+                {
+                  "id": "\ud800",
+                  "startLine": 0,
+                  "endLine": 0,
+                  "state": "reviewed",
+                  "textHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "markedAt": "2026-10-24T10:00:00Z"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "parses escaped lone low surrogate in mark id",
+      "operation": "parse-marks-file",
+      "input": {
+        "raw": "{\"version\":1,\"files\":{\"a.ts\":{\"marks\":[{\"id\":\"\\udc00\",\"startLine\":0,\"endLine\":0,\"state\":\"reviewed\",\"textHash\":\"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"markedAt\":\"2026-10-24T10:00:00Z\"}]}}}"
+      },
+      "expected": {
+        "ok": true,
+        "file": {
+          "version": 1,
+          "files": {
+            "a.ts": {
+              "marks": [
+                {
+                  "id": "\udc00",
+                  "startLine": 0,
+                  "endLine": 0,
+                  "state": "reviewed",
+                  "textHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "markedAt": "2026-10-24T10:00:00Z"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "serializes unpaired surrogates as escapes and keeps pairs literal",
+      "operation": "serialize-marks-file",
+      "input": {
+        "file": {
+          "version": 1,
+          "files": {
+            "src/a.ts": {
+              "marks": [
+                {
+                  "id": "high-\ud800",
+                  "startLine": 0,
+                  "endLine": 0,
+                  "state": "reviewed",
+                  "textHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "markedAt": "2026-10-24T10:00:00Z"
+                },
+                {
+                  "id": "low-\udc00",
+                  "startLine": 1,
+                  "endLine": 1,
+                  "state": "question",
+                  "textHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "markedAt": "2026-10-24T10:00:00Z"
+                },
+                {
+                  "id": "pair-😀",
+                  "startLine": 2,
+                  "endLine": 2,
+                  "state": "reviewed",
+                  "textHash": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "markedAt": "2026-10-24T10:00:00Z"
+                }
+              ]
+            }
+          }
+        }
+      },
+      "expected": {
+        "content": "{\n  \"version\": 1,\n  \"files\": {\n    \"src/a.ts\": {\n      \"marks\": [\n        {\n          \"id\": \"high-\\ud800\",\n          \"startLine\": 0,\n          \"endLine\": 0,\n          \"state\": \"reviewed\",\n          \"textHash\": \"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n          \"markedAt\": \"2026-10-24T10:00:00Z\"\n        },\n        {\n          \"id\": \"low-\\udc00\",\n          \"startLine\": 1,\n          \"endLine\": 1,\n          \"state\": \"question\",\n          \"textHash\": \"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n          \"markedAt\": \"2026-10-24T10:00:00Z\"\n        },\n        {\n          \"id\": \"pair-😀\",\n          \"startLine\": 2,\n          \"endLine\": 2,\n          \"state\": \"reviewed\",\n          \"textHash\": \"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n          \"markedAt\": \"2026-10-24T10:00:00Z\"\n        }\n      ]\n    }\n  }\n}\n"
+      }
     }
   ]
 }

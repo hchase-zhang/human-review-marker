@@ -88,6 +88,7 @@ private fun jsonIntegerField(record: JsonObject, key: String): Int? {
  */
 fun parseMarksFile(raw: String): MarksFile {
     val parsed: JsonElement = try {
+        requireStrictJsonSyntax(raw)
         Json.parseToJsonElement(raw)
     } catch (error: Exception) {
         throw IllegalArgumentException("Marks file is not valid JSON: ${error.message}", error)
@@ -233,7 +234,9 @@ fun serializeMarksFile(file: MarksFile): String {
 private fun encodeJsonString(value: String): String {
     val builder = StringBuilder(value.length + 2)
     builder.append('"')
-    for (character in value) {
+    var index = 0
+    while (index < value.length) {
+        val character = value[index]
         when (character) {
             '"' -> builder.append("\\\"")
             '\\' -> builder.append("\\\\")
@@ -243,14 +246,244 @@ private fun encodeJsonString(value: String): String {
             '\r' -> builder.append("\\r")
             '\t' -> builder.append("\\t")
             else -> {
-                if (character < '\u0020') {
-                    builder.append("\\u").append(character.code.toString(16).padStart(4, '0'))
-                } else {
-                    builder.append(character)
+                when {
+                    character < '\u0020' -> appendUnicodeEscape(builder, character)
+                    character.isHighSurrogate() -> {
+                        if (index + 1 < value.length && value[index + 1].isLowSurrogate()) {
+                            builder.append(character).append(value[index + 1])
+                            index += 2
+                            continue
+                        }
+                        appendUnicodeEscape(builder, character)
+                    }
+                    character.isLowSurrogate() -> appendUnicodeEscape(builder, character)
+                    else -> builder.append(character)
                 }
             }
         }
+        index += 1
     }
     builder.append('"')
     return builder.toString()
+}
+
+private fun appendUnicodeEscape(builder: StringBuilder, character: Char) {
+    builder.append("\\u").append(character.code.toString(16).padStart(4, '0'))
+}
+
+private const val MAX_JSON_NESTING_DEPTH = 128
+
+/**
+ * Strict RFC 8259 / ECMAScript JSON grammar check before kotlinx parsing:
+ * kotlinx's default reader accepts non-JSON forms such as `+1`, leading zeros,
+ * `1.`, raw control characters in strings, and non-JSON escapes even with
+ * `isLenient = false`. Only ASCII whitespace is skipped and only standard
+ * number/string tokens are accepted, matching `JSON.parse`.
+ */
+private fun requireStrictJsonSyntax(source: String) {
+    StrictJsonSyntaxValidator(source).validate()
+}
+
+private class StrictJsonSyntaxValidator(private val source: String) {
+    private var position = 0
+    private var depth = 0
+
+    fun validate() {
+        skipWhitespace()
+        parseValue()
+        skipWhitespace()
+        if (position != source.length) {
+            fail("unexpected trailing characters")
+        }
+    }
+
+    private fun parseValue() {
+        if (position >= source.length) {
+            fail("expected JSON value")
+        }
+        when (val character = source[position]) {
+            '{' -> parseObject()
+            '[' -> parseArray()
+            '"' -> parseString()
+            't' -> expectLiteral("true")
+            'f' -> expectLiteral("false")
+            'n' -> expectLiteral("null")
+            '-', in '0'..'9' -> parseNumber()
+            else -> fail("unexpected character '$character'")
+        }
+    }
+
+    private fun parseObject() {
+        enterContainer()
+        position += 1
+        skipWhitespace()
+        if (consumeIf('}')) {
+            exitContainer()
+            return
+        }
+        while (true) {
+            skipWhitespace()
+            parseString()
+            skipWhitespace()
+            expect(':')
+            skipWhitespace()
+            parseValue()
+            skipWhitespace()
+            if (consumeIf(',')) {
+                continue
+            }
+            if (consumeIf('}')) {
+                exitContainer()
+                return
+            }
+            fail("expected ',' or '}' in object")
+        }
+    }
+
+    private fun parseArray() {
+        enterContainer()
+        position += 1
+        skipWhitespace()
+        if (consumeIf(']')) {
+            exitContainer()
+            return
+        }
+        while (true) {
+            skipWhitespace()
+            parseValue()
+            skipWhitespace()
+            if (consumeIf(',')) {
+                continue
+            }
+            if (consumeIf(']')) {
+                exitContainer()
+                return
+            }
+            fail("expected ',' or ']' in array")
+        }
+    }
+
+    private fun enterContainer() {
+        depth += 1
+        if (depth > MAX_JSON_NESTING_DEPTH) {
+            fail("nesting depth exceeds $MAX_JSON_NESTING_DEPTH")
+        }
+    }
+
+    private fun exitContainer() {
+        depth -= 1
+    }
+
+    private fun parseString() {
+        expect('"')
+        while (position < source.length) {
+            val character = source[position]
+            position += 1
+            when {
+                character == '"' -> return
+                character == '\\' -> parseEscapeSequence()
+                character < '\u0020' -> fail("unescaped control character in string")
+            }
+        }
+        fail("unterminated string")
+    }
+
+    private fun parseEscapeSequence() {
+        if (position >= source.length) {
+            fail("unterminated escape sequence")
+        }
+        val escape = source[position]
+        position += 1
+        if (escape == 'u') {
+            repeat(4) {
+                if (position >= source.length || !isAsciiHexDigit(source[position])) {
+                    fail("expected 4 hex digits after \\u")
+                }
+                position += 1
+            }
+            return
+        }
+        if (escape !in "\"\\/bfnrt") {
+            fail("invalid escape character '$escape'")
+        }
+    }
+
+    private fun parseNumber() {
+        consumeIf('-')
+        if (position >= source.length) {
+            fail("expected digit after minus sign")
+        }
+        when (source[position]) {
+            '0' -> {
+                position += 1
+                if (position < source.length && source[position] in '0'..'9') {
+                    fail("leading zeros are not allowed")
+                }
+            }
+            in '1'..'9' -> skipDigits()
+            else -> fail("expected digit in number")
+        }
+        if (consumeIf('.')) {
+            requireDigits()
+        }
+        if (position < source.length && (source[position] == 'e' || source[position] == 'E')) {
+            position += 1
+            if (position < source.length && (source[position] == '+' || source[position] == '-')) {
+                position += 1
+            }
+            requireDigits()
+        }
+    }
+
+    private fun skipDigits() {
+        while (position < source.length && source[position] in '0'..'9') {
+            position += 1
+        }
+    }
+
+    private fun requireDigits() {
+        if (position >= source.length || source[position] !in '0'..'9') {
+            fail("expected digit in number")
+        }
+        skipDigits()
+    }
+
+    private fun expectLiteral(literal: String) {
+        if (!source.startsWith(literal, position)) {
+            fail("expected literal $literal")
+        }
+        position += literal.length
+    }
+
+    private fun skipWhitespace() {
+        while (position < source.length) {
+            when (source[position]) {
+                ' ', '\t', '\n', '\r' -> position += 1
+                else -> return
+            }
+        }
+    }
+
+    private fun expect(character: Char) {
+        if (position >= source.length || source[position] != character) {
+            fail("expected '$character'")
+        }
+        position += 1
+    }
+
+    private fun consumeIf(character: Char): Boolean {
+        if (position < source.length && source[position] == character) {
+            position += 1
+            return true
+        }
+        return false
+    }
+
+    private fun isAsciiHexDigit(character: Char): Boolean {
+        return character in '0'..'9' || character in 'a'..'f' || character in 'A'..'F'
+    }
+
+    private fun fail(reason: String): Nothing {
+        throw IllegalArgumentException("Invalid JSON at position $position: $reason")
+    }
 }

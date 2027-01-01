@@ -76,6 +76,62 @@
       "expected": {
         "textHash": "sha256:cb2286eb024fb04c36a9b0ea7850578fe309db120323d505bb35c23210b2c553"
       }
+    },
+    {
+      "name": "hashes unpaired high surrogate as U+FFFD",
+      "operation": "hash-marked-lines",
+      "input": {
+        "lines": [
+          "\ud800"
+        ],
+        "startLine": 0,
+        "endLine": 0
+      },
+      "expected": {
+        "textHash": "sha256:83d544ccc223c057d2bf80d3f2a32982c32c3c0db8e2674820da5064783fb097"
+      }
+    },
+    {
+      "name": "hashes unpaired low surrogate as U+FFFD",
+      "operation": "hash-marked-lines",
+      "input": {
+        "lines": [
+          "\udc00"
+        ],
+        "startLine": 0,
+        "endLine": 0
+      },
+      "expected": {
+        "textHash": "sha256:83d544ccc223c057d2bf80d3f2a32982c32c3c0db8e2674820da5064783fb097"
+      }
+    },
+    {
+      "name": "hashes adjacent unpaired high surrogates individually",
+      "operation": "hash-marked-lines",
+      "input": {
+        "lines": [
+          "\ud800\ud800"
+        ],
+        "startLine": 0,
+        "endLine": 0
+      },
+      "expected": {
+        "textHash": "sha256:52793f8dc1d85e409f8c88be99d8b31d58f676246340150f406289e04a11151e"
+      }
+    },
+    {
+      "name": "hashes mixed lone surrogates and paired emoji by UTF-8 rules",
+      "operation": "hash-marked-lines",
+      "input": {
+        "lines": [
+          "a\ud800b\udc00\ud83d\ude00"
+        ],
+        "startLine": 0,
+        "endLine": 0
+      },
+      "expected": {
+        "textHash": "sha256:543d9d6ac28f489926697821006c471a78bf5992b9598321e8cb081bda973e98"
+      }
     }
   ]
 }

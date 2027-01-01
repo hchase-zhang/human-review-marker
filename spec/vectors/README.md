@@ -129,7 +129,8 @@ vectors evaluate; the normative sources govern if they differ.
 ### Hashing and document state
 
 - `hash-marked-lines`: input `{ lines, startLine, endLine }`; returns
-  `{ textHash }` computed over `lines[startLine..endLine]` joined with `\n`.
+  `{ textHash }` computed over `lines[startLine..endLine]` joined with `\n`,
+  encoded as WHATWG UTF-8 (each unpaired surrogate encodes as `U+FFFD`).
 - `normalize-text-for-comparison`: input `{ text }`; returns `{ text }` with
   one leading U+FEFF removed and every `\r\n` or lone `\r` replaced by `\n`.
   A BOM anywhere else is preserved.

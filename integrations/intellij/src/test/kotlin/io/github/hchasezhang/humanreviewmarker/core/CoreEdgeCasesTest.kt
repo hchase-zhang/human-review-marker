@@ -6,6 +6,8 @@ import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
 
 class CoreEdgeCasesTest {
 
@@ -26,6 +28,42 @@ class CoreEdgeCasesTest {
         assertTrue(content.contains("\"src/中文/😀.ts\""))
         assertTrue(content.contains("\\\"引号\\\"-\\\\-\\n-\\t-\\u0001-\\b-\\f-\\r"))
         assertEquals(file.files, parseMarksFile(content).files)
+    }
+
+    @Test
+    fun `lone surrogates serialize as escapes and round trip through UTF-8 file writes`() {
+        val mark = Mark(
+            id = "a\uD800b\uD83D\uDE00",
+            startLine = 0,
+            endLine = 0,
+            state = MarkState.REVIEWED,
+            textHash = "sha256:ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+            markedAt = "2026-10-24T10:00:00Z",
+        )
+        val file = MarksFile(files = mapOf("src/\uDC00.ts" to FileMarks(listOf(mark))))
+        val content = serializeMarksFile(file)
+
+        assertTrue(content.contains("\"a\\ud800b\uD83D\uDE00\""))
+        assertTrue(content.contains("\"src/\\udc00.ts\""))
+
+        val tempFile = Files.createTempFile("hrm-surrogate-", ".json")
+        try {
+            Files.writeString(tempFile, content, StandardCharsets.UTF_8)
+            val written = Files.readString(tempFile, StandardCharsets.UTF_8)
+            assertEquals(file.files, parseMarksFile(written).files)
+        } finally {
+            Files.deleteIfExists(tempFile)
+        }
+    }
+
+    @Test
+    fun `unpaired surrogates hash like U+FFFD instead of ASCII question mark`() {
+        assertEquals(sha256Prefixed("\uFFFD"), sha256Prefixed("\uD800"))
+        assertEquals(sha256Prefixed("\uFFFD"), sha256Prefixed("\uDC00"))
+        assertEquals(sha256Prefixed("\uFFFD\uFFFD"), sha256Prefixed("\uD800\uD800"))
+        assertEquals(sha256Prefixed("a\uFFFDb"), sha256Prefixed("a\uD800b"))
+        assertTrue(sha256Prefixed("\uD800") != sha256Prefixed("?"))
+        assertTrue(sha256Prefixed("\uD83D\uDE00") != sha256Prefixed("\uFFFD"))
     }
 
     @Test

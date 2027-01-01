@@ -28,7 +28,7 @@ Review Marker implementation.
   normalization on the two texts without splitting.
 - **Text hash:** `sha256:<hex>` (64 lowercase hex digits) over the marked lines
   joined with `\n`, with no trailing newline, computed from the line text above
-  as UTF-8.
+  as UTF-8 (per WHATWG UTF-8, each unpaired surrogate encodes as `U+FFFD`).
 - **State:** `reviewed` or `question`.
 - **Version:** currently `1`. Consumers should reject files whose `version`
   they do not support instead of guessing.
@@ -47,7 +47,9 @@ Review Marker implementation.
 - **JSON string escaping:** canonical output escapes `"` as `\"`, `\` as `\\`,
   and control characters U+0000–U+001F using `\b`, `\f`, `\n`, `\r`, `\t` for
   U+0008, U+000C, U+000A, U+000D, U+0009 and lowercase `\u00xx` for the rest.
-  `/`, U+007F, and all non-ASCII characters are written as-is in UTF-8; this
-  matches JavaScript `JSON.stringify` output for well-formed strings.
+  `/`, U+007F, and all non-ASCII characters are written as-is in UTF-8; unpaired
+  UTF-16 surrogates are escaped as lowercase `\uXXXX` while valid surrogate
+  pairs are written as-is in UTF-8; this matches JavaScript well-formed
+  `JSON.stringify` output.
 - **Local only:** the `.human-review-marker/` directory is ignored by this
   repository's `.gitignore` and is not synced or uploaded by any plugin.
