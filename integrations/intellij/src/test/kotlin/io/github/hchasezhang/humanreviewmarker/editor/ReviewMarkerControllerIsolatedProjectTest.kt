@@ -3,6 +3,7 @@ package io.github.hchasezhang.humanreviewmarker.editor
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.command.CommandProcessor
+import com.intellij.openapi.command.undo.UndoManager
 import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
@@ -543,6 +544,7 @@ class ReviewMarkerControllerIsolatedProjectTest : HeavyPlatformTestCase() {
             writeIsolatedSource(context.isolatedRoot, sourceRelative, "alpha\nchanged\n")
             val sourceFile = refreshLocalPath(context.isolatedRoot.resolve(sourceRelative))
             runWriteAction { sourceFile.refresh(false, false, null) }
+            restoreStaleMarksBeforeSyntheticEvent(context, sourceRelative, originalText)
             val parentVirtualFile = requireNotNull(sourceFile.parent)
             val createEvent = VFileCreateEvent(
                 VFileEvent.REFRESH_REQUESTOR,
@@ -584,6 +586,7 @@ class ReviewMarkerControllerIsolatedProjectTest : HeavyPlatformTestCase() {
 
             writeIsolatedSource(context.isolatedRoot, sourceRelative, "alpha\nchanged\n")
             runWriteAction { sourceFile.refresh(false, false, null) }
+            restoreStaleMarksBeforeSyntheticEvent(context, sourceRelative, originalText)
             context.controller.dispatchVfsEventForTest(
                 VFileDeleteEvent(VFileEvent.REFRESH_REQUESTOR, sourceFile),
             )
@@ -617,6 +620,7 @@ class ReviewMarkerControllerIsolatedProjectTest : HeavyPlatformTestCase() {
             writeIsolatedSource(context.isolatedRoot, sourceRelative, "alpha\nchanged\n")
             val targetFile = refreshLocalPath(context.isolatedRoot.resolve(sourceRelative))
             runWriteAction { targetFile.refresh(false, false, null) }
+            restoreStaleMarksBeforeSyntheticEvent(context, sourceRelative, originalText)
             val renameEvent = VFilePropertyChangeEvent(
                 VFileEvent.REFRESH_REQUESTOR,
                 targetFile,
@@ -800,6 +804,310 @@ class ReviewMarkerControllerIsolatedProjectTest : HeavyPlatformTestCase() {
         }
     }
 
+    fun testUndoBackToSavedContentWithoutSavingDiscardsDraftAndRestoresMarks() {
+        withIsolatedController("undo-to-clean") { context ->
+            val sourceRelative = "src/undo-clean.ts"
+            val initialText = "alpha\nbeta\n"
+            writeIsolatedSource(context.isolatedRoot, sourceRelative, initialText)
+            writeIsolatedMarks(
+                context.isolatedRoot,
+                mapOf(sourceRelative to FileMarks(listOf(createMark("m1", 0, 0, splitSourceTextLines(initialText))))),
+            )
+            val opened = openIsolatedEditor(context, sourceRelative)
+            waitFor { context.controller.documentStateForTest(opened.file) == DocumentState.CLEAN }
+
+            runDocumentEdit { opened.document.replaceString(0, "alpha".length, "gamma") }
+            waitFor { context.controller.hasDraftForTest(opened.file) }
+            assertEquals(emptyList<Mark>(), context.controller.draftMarksForTest(opened.file))
+
+            val fileEditor = FileEditorManager.getInstance(context.isolatedProject).getEditors(opened.file).first()
+            UndoManager.getInstance(context.isolatedProject).undo(fileEditor)
+            assertEquals(initialText, opened.document.text)
+
+            waitFor(timeoutSeconds = 5) {
+                !context.controller.hasDraftForTest(opened.file) &&
+                    context.controller.documentStateForTest(opened.file) == DocumentState.CLEAN &&
+                    context.controller.isReconcileIdleForTest()
+            }
+            val renderedLines = opened.editor.markupModel.allHighlighters
+                .filter { it.layer == HighlighterLayer.ADDITIONAL_SYNTAX && it.gutterIconRenderer != null }
+                .map { opened.document.getLineNumber(it.startOffset) }
+                .sorted()
+            assertEquals(listOf(0), renderedLines)
+
+            selectLines(opened.editor, 1, 1)
+            context.controller.markSelection(opened.editor, MarkState.QUESTION)
+            waitFor {
+                readMarksFileAt(context.isolatedRoot).files[sourceRelative]?.marks?.size == 2 &&
+                    !context.controller.hasDraftForTest(opened.file)
+            }
+        }
+    }
+
+    fun testSave2BeforePrecheckRunsChainsCommitAgainstLatestSavedSource() {
+        withIsolatedController(
+            "save2-precheck-window",
+            controllerFactory = { store -> SourceReadGateController(project, store, pauseOnCall = 1) },
+        ) { context ->
+            val gate = context.controller as SourceReadGateController
+            val sourceRelative = "src/save2-precheck.ts"
+            val opened = try {
+                val initialText = "alpha\nbeta\n"
+                writeIsolatedSource(context.isolatedRoot, sourceRelative, initialText)
+                writeIsolatedMarks(
+                    context.isolatedRoot,
+                    mapOf(sourceRelative to FileMarks(listOf(createMark("m1", 0, 0, splitSourceTextLines(initialText))))),
+                )
+                val openedDocument = openIsolatedEditor(context, sourceRelative)
+                waitFor { context.controller.documentStateForTest(openedDocument.file) == DocumentState.CLEAN }
+
+                runDocumentEdit { openedDocument.document.insertString(0, "first\n") }
+                waitFor { context.controller.draftMarksForTest(openedDocument.file)?.singleOrNull()?.startLine == 1 }
+
+                runWriteAction { FileDocumentManager.getInstance().saveDocument(openedDocument.document) }
+                assertTrue(gate.sourceReadCompletedLatch.await(10, TimeUnit.SECONDS))
+
+                // Save2 completes while Save1's precheck has not even been posted yet.
+                runDocumentEdit { openedDocument.document.insertString(0, "second\n") }
+                runWriteAction { FileDocumentManager.getInstance().saveDocument(openedDocument.document) }
+                assertFalse(FileDocumentManager.getInstance().isDocumentUnsaved(openedDocument.document))
+                assertEquals(
+                    listOf(0),
+                    readMarksFileAt(context.isolatedRoot).files[sourceRelative]?.marks?.map { it.startLine },
+                )
+                openedDocument
+            } finally {
+                gate.releaseSourceReadLatch.countDown()
+            }
+
+            waitFor {
+                !context.controller.hasDraftForTest(opened.file) &&
+                    readMarksFileAt(context.isolatedRoot).files[sourceRelative]?.marks?.map { it.startLine } == listOf(2)
+            }
+            val marks = readMarksFileAt(context.isolatedRoot).files.getValue(sourceRelative).marks
+            assertEquals("m1", marks.single().id)
+            assertEquals(DocumentState.CLEAN, context.controller.documentStateForTest(opened.file))
+        }
+    }
+
+    fun testSave2DuringPostTransactionSourceReadUsesLatestSavedSourceAtSettle() {
+        withIsolatedController(
+            "save2-settle-window",
+            controllerFactory = { store -> SourceReadGateController(project, store, pauseOnCall = 2) },
+        ) { context ->
+            val gate = context.controller as SourceReadGateController
+            val sourceRelative = "src/save2-settle.ts"
+            val opened = try {
+                val initialText = "alpha\nbeta\n"
+                writeIsolatedSource(context.isolatedRoot, sourceRelative, initialText)
+                writeIsolatedMarks(
+                    context.isolatedRoot,
+                    mapOf(sourceRelative to FileMarks(listOf(createMark("m1", 0, 0, splitSourceTextLines(initialText))))),
+                )
+                val openedDocument = openIsolatedEditor(context, sourceRelative)
+                waitFor { context.controller.documentStateForTest(openedDocument.file) == DocumentState.CLEAN }
+
+                runDocumentEdit { openedDocument.document.insertString(0, "first\n") }
+                waitFor { context.controller.draftMarksForTest(openedDocument.file)?.singleOrNull()?.startLine == 1 }
+
+                runWriteAction { FileDocumentManager.getInstance().saveDocument(openedDocument.document) }
+                // Pump EDT so the precheck runnable can run; sourceRead still blocks before returning.
+                waitFor(timeoutSeconds = 10) { gate.sourceReadCompletedLatch.count == 0L }
+                // Save1 already committed line 1 and is now reading latestSourceText.
+                assertEquals(
+                    listOf(1),
+                    readMarksFileAt(context.isolatedRoot).files[sourceRelative]?.marks?.map { it.startLine },
+                )
+
+                runDocumentEdit { openedDocument.document.insertString(0, "second\n") }
+                runWriteAction { FileDocumentManager.getInstance().saveDocument(openedDocument.document) }
+                assertFalse(FileDocumentManager.getInstance().isDocumentUnsaved(openedDocument.document))
+                openedDocument
+            } finally {
+                gate.releaseSourceReadLatch.countDown()
+            }
+
+            waitFor {
+                !context.controller.hasDraftForTest(opened.file) &&
+                    readMarksFileAt(context.isolatedRoot).files[sourceRelative]?.marks?.map { it.startLine } == listOf(2)
+            }
+            val marks = readMarksFileAt(context.isolatedRoot).files.getValue(sourceRelative).marks
+            assertEquals("m1", marks.single().id)
+            assertEquals(DocumentState.CLEAN, context.controller.documentStateForTest(opened.file))
+        }
+    }
+
+    fun testClearAllDuringActiveCommitBeforeTransactionIsNotOverwritten() {
+        val gateStore = CommitBoundaryGateStore()
+        withIsolatedController("clear-during-commit", storeFactory = { gateStore }) { context ->
+            val sourceRelative = "src/clear-during-commit.ts"
+            val opened = try {
+                val initialText = "a\nb\nc\n"
+                writeIsolatedSource(context.isolatedRoot, sourceRelative, initialText)
+                writeIsolatedMarks(
+                    context.isolatedRoot,
+                    mapOf(sourceRelative to FileMarks(listOf(createMark("m0", 0, 0, splitSourceTextLines(initialText))))),
+                )
+                val openedDocument = openIsolatedEditor(context, sourceRelative)
+                waitFor { context.controller.documentStateForTest(openedDocument.file) == DocumentState.CLEAN }
+
+                runDocumentEdit { openedDocument.document.insertString(0, "inserted\n") }
+                val textNow = openedDocument.document.text
+                val cLine = openedDocument.document.getLineNumber(textNow.indexOf("\nc") + 1)
+                selectLines(openedDocument.editor, cLine, cLine)
+                context.controller.markSelection(openedDocument.editor, MarkState.REVIEWED)
+                assertEquals(2, context.controller.draftMarksForTest(openedDocument.file)?.size)
+
+                gateStore.blockCommitEnsure.set(true)
+                runWriteAction { FileDocumentManager.getInstance().saveDocument(openedDocument.document) }
+                waitFor { gateStore.commitEnsureEntered.count == 0L }
+                assertFalse(FileDocumentManager.getInstance().isDocumentUnsaved(openedDocument.document))
+
+                context.controller.clearFileMarks(openedDocument.editor)
+                waitFor { readMarksFileAt(context.isolatedRoot).files[sourceRelative] == null }
+                openedDocument
+            } finally {
+                gateStore.releaseAll()
+            }
+
+            pumpEventsFor(1000)
+            waitFor { context.controller.isReconcileIdleForTest() && !context.controller.hasDraftForTest(opened.file) }
+            assertTrue(readMarksFileAt(context.isolatedRoot).files[sourceRelative]?.marks.isNullOrEmpty())
+        }
+    }
+
+    fun testCloseAfterRevertBeforeCleanReconcileDoesNotCommitAbandonedDraft() {
+        val gateStore = CommitBoundaryGateStore()
+        withIsolatedController("revert-close", storeFactory = { gateStore }) { context ->
+            val sourceRelative = "src/revert-close.ts"
+            val initialText = "one\ntwo\nthree\n"
+            writeIsolatedSource(context.isolatedRoot, sourceRelative, initialText)
+            writeIsolatedMarks(
+                context.isolatedRoot,
+                mapOf(sourceRelative to FileMarks(listOf(createMark("m0", 0, 0, splitSourceTextLines(initialText))))),
+            )
+            val opened = openIsolatedEditor(context, sourceRelative)
+            waitFor { context.controller.documentStateForTest(opened.file) == DocumentState.CLEAN }
+
+            runDocumentEdit { opened.document.insertString(0, "changed\n") }
+            selectLines(opened.editor, 2, 2)
+            context.controller.markSelection(opened.editor, MarkState.REVIEWED)
+            assertTrue(context.controller.draftMarksForTest(opened.file)!!.size >= 2)
+
+            gateStore.blockReconcileEnsure.set(true)
+            try {
+                runWriteAction { FileDocumentManager.getInstance().reloadFromDisk(opened.document) }
+                assertFalse(FileDocumentManager.getInstance().isDocumentUnsaved(opened.document))
+                waitFor { gateStore.reconcileEnsureEntered.count == 0L }
+
+                runWriteAction { FileEditorManager.getInstance(context.isolatedProject).closeFile(opened.file) }
+                pumpEventsFor(1500)
+            } finally {
+                gateStore.releaseAll()
+            }
+
+            pumpEventsFor(500)
+            val remaining = readMarksFileAt(context.isolatedRoot).files[sourceRelative]?.marks.orEmpty()
+            assertEquals(listOf("m0"), remaining.map { it.id })
+        }
+    }
+
+    fun testPruneWaitingOnLockDoesNotDeleteMarksValidForRestoredSource() {
+        withIsolatedController("prune-stale-read") { context ->
+            val sourceRelative = "src/prune-race.ts"
+            val originalText = "alpha\nbeta\n"
+            writeIsolatedSource(context.isolatedRoot, sourceRelative, originalText)
+            writeIsolatedMarks(
+                context.isolatedRoot,
+                mapOf(
+                    sourceRelative to FileMarks(
+                        listOf(
+                            createMark("keep", 0, 0, splitSourceTextLines(originalText)),
+                            createMark("remove", 1, 1, splitSourceTextLines(originalText)),
+                        ),
+                    ),
+                ),
+            )
+            val file = refreshLocalPath(context.isolatedRoot.resolve(sourceRelative))
+            context.store.ensureRootLoaded(context.isolatedRoot)
+            assertEquals(2, context.controller.persistedMarksForTest(file).size)
+
+            val lockAcquired = CountDownLatch(1)
+            val releaseBlocker = CountDownLatch(1)
+            val blocker = Thread {
+                context.store.updateFileMarks(context.isolatedRoot, "src/other.ts") { marks ->
+                    lockAcquired.countDown()
+                    releaseBlocker.await(20, TimeUnit.SECONDS)
+                    marks
+                }
+            }.apply { isDaemon = true; start() }
+            assertTrue(lockAcquired.await(5, TimeUnit.SECONDS))
+
+            try {
+                val path = context.isolatedRoot.resolve(sourceRelative)
+                Files.writeString(path, "gamma\ndelta\n", StandardCharsets.UTF_8)
+                runWriteAction { file.refresh(false, false, null) }
+                pumpEventsFor(600)
+                Files.writeString(path, originalText, StandardCharsets.UTF_8)
+                pumpEventsFor(200)
+            } finally {
+                releaseBlocker.countDown()
+            }
+            blocker.join(5000)
+            pumpEventsFor(800)
+            runWriteAction { file.refresh(false, false, null) }
+            pumpEventsFor(500)
+
+            val remainingIds = readMarksFileAt(context.isolatedRoot).files[sourceRelative]?.marks?.map { it.id }?.sorted()
+            assertEquals(listOf("keep", "remove"), remainingIds)
+        }
+    }
+
+    fun testCleanCommandRetryDoesNotWriteToOldPathAfterRename() {
+        val firstFailureEntered = CountDownLatch(1)
+        val releaseFirstFailure = CountDownLatch(1)
+        val failedOnce = AtomicBoolean(false)
+        val baseAdapter = IntelliJMarkStorageAdapter()
+        val failingOnceAdapter = object : MarksStorageAdapter by baseAdapter {
+            override fun writeText(filePath: Path, content: String) {
+                if (filePath.fileName.toString().endsWith(".tmp") && failedOnce.compareAndSet(false, true)) {
+                    firstFailureEntered.countDown()
+                    releaseFirstFailure.await(20, TimeUnit.SECONDS)
+                    throw IOException("simulated transient write failure")
+                }
+                baseAdapter.writeText(filePath, content)
+            }
+        }
+        withIsolatedController("clean-retry-rename", storageAdapter = failingOnceAdapter) { context ->
+            val sourceRelative = "src/retry-old.ts"
+            val initialText = "alpha\nbeta\n"
+            writeIsolatedSource(context.isolatedRoot, sourceRelative, initialText)
+            writeIsolatedMarks(
+                context.isolatedRoot,
+                mapOf(sourceRelative to FileMarks(listOf(createMark("m0", 0, 0, splitSourceTextLines(initialText))))),
+            )
+            val opened = openIsolatedEditor(context, sourceRelative)
+            waitFor { context.controller.documentStateForTest(opened.file) == DocumentState.CLEAN }
+
+            selectLines(opened.editor, 1, 1)
+            context.controller.markSelection(opened.editor, MarkState.REVIEWED)
+            try {
+                assertTrue(firstFailureEntered.await(10, TimeUnit.SECONDS))
+                runWriteAction { opened.file.rename(context.isolatedProject, "renamed.ts") }
+            } finally {
+                releaseFirstFailure.countDown()
+            }
+
+            waitFor {
+                readMarksFileAt(context.isolatedRoot).files["src/renamed.ts"]?.marks?.map { it.id } == listOf("m0")
+            }
+            pumpEventsFor(1500)
+            val filesAfterRetries = readMarksFileAt(context.isolatedRoot).files
+            assertFalse("Old key must not be recreated by a retry: ${filesAfterRetries.keys}", sourceRelative in filesAfterRetries)
+            assertEquals(listOf("m0"), filesAfterRetries["src/renamed.ts"]?.marks?.map { it.id })
+        }
+    }
+
     private class OpenedIsolatedDocument(
         val file: VirtualFile,
         val editor: Editor,
@@ -814,6 +1122,37 @@ class ReviewMarkerControllerIsolatedProjectTest : HeavyPlatformTestCase() {
         val controller: ReviewMarkerController,
     )
 
+    private fun restoreStaleMarksBeforeSyntheticEvent(
+        context: IsolatedControllerContext,
+        sourceRelative: String,
+        originalText: String,
+    ) {
+        // The real VFS refresh above emits content-change events that prune stale marks
+        // on their own. Drain them first, then restore a stale entry without a VFS write
+        // so the test fails unless the synthetic event branch itself triggers pruning.
+        pumpEventsFor(800)
+        writeIsolatedMarks(
+            context.isolatedRoot,
+            mapOf(
+                sourceRelative to FileMarks(
+                    listOf(
+                        createMark("keep", 0, 0, splitSourceTextLines(originalText)),
+                        createMark("remove", 1, 1, splitSourceTextLines(originalText)),
+                    ),
+                ),
+            ),
+        )
+        context.store.reloadRoot(context.isolatedRoot)
+        assertEquals(
+            listOf("keep", "remove"),
+            context.store.getMarks(context.isolatedRoot, sourceRelative).map { it.id }.sorted(),
+        )
+        assertEquals(
+            listOf("keep", "remove"),
+            readMarksFileAt(context.isolatedRoot).files[sourceRelative]?.marks?.map { it.id }?.sorted(),
+        )
+    }
+
     private fun withIsolatedController(
         scenarioName: String,
         storageAdapter: MarksStorageAdapter = IntelliJMarkStorageAdapter(),
@@ -823,13 +1162,14 @@ class ReviewMarkerControllerIsolatedProjectTest : HeavyPlatformTestCase() {
                 logMessage = { message -> Logger.getInstance(ReviewMarkerControllerIsolatedProjectTest::class.java).warn(message) },
             )
         },
+        controllerFactory: (WorkspaceMarksStore) -> ReviewMarkerController = { store -> ReviewMarkerController(project, store) },
         body: (IsolatedControllerContext) -> Unit,
     ) {
         val store = storeFactory(storageAdapter)
         val defaultInstance = project.getService(ReviewMarkerController::class.java)
         Disposer.dispose(defaultInstance)
 
-        val createdController = ReviewMarkerController(project, store)
+        val createdController = controllerFactory(store)
         val replacementParent = Disposer.newDisposable("hrm-heavy-service-$scenarioName")
         serviceDisposables.add(replacementParent)
         createdControllers.add(createdController)
@@ -981,6 +1321,59 @@ class ReviewMarkerControllerIsolatedProjectTest : HeavyPlatformTestCase() {
                 releaseAllEnsures.await(30, TimeUnit.SECONDS)
             }
             super.ensureRootLoaded(rootDirectory)
+        }
+    }
+
+    private class CommitBoundaryGateStore : WorkspaceMarksStore(
+        IntelliJMarkStorageAdapter(),
+        logMessage = { message -> Logger.getInstance(CommitBoundaryGateStore::class.java).warn(message) },
+    ) {
+        val blockReconcileEnsure = AtomicBoolean(false)
+        val blockCommitEnsure = AtomicBoolean(false)
+        val reconcileEnsureEntered = CountDownLatch(1)
+        val commitEnsureEntered = CountDownLatch(1)
+        private val releaseLatch = CountDownLatch(1)
+
+        fun releaseAll() {
+            releaseLatch.countDown()
+        }
+
+        override fun ensureRootLoaded(rootDirectory: Path) {
+            val stack = Thread.currentThread().stackTrace
+            if (
+                blockReconcileEnsure.get() &&
+                stack.any { it.className.contains("ReviewMarkerController") && it.methodName.contains("scheduleReconcile") }
+            ) {
+                reconcileEnsureEntered.countDown()
+                releaseLatch.await(30, TimeUnit.SECONDS)
+            }
+            if (
+                blockCommitEnsure.get() &&
+                stack.any { it.className.contains("ReviewMarkerController") && it.methodName.contains("startCommitTransaction") }
+            ) {
+                commitEnsureEntered.countDown()
+                releaseLatch.await(30, TimeUnit.SECONDS)
+            }
+            super.ensureRootLoaded(rootDirectory)
+        }
+    }
+
+    private class SourceReadGateController(
+        project: Project,
+        store: WorkspaceMarksStore,
+        private val pauseOnCall: Int,
+    ) : ReviewMarkerController(project, store) {
+        private val readCalls = AtomicInteger(0)
+        val sourceReadCompletedLatch = CountDownLatch(1)
+        val releaseSourceReadLatch = CountDownLatch(1)
+
+        override fun readSavedSourceText(file: VirtualFile, resolved: ResolvedWorkspaceFile): String? {
+            val text = super.readSavedSourceText(file, resolved)
+            if (text != null && readCalls.incrementAndGet() == pauseOnCall) {
+                sourceReadCompletedLatch.countDown()
+                releaseSourceReadLatch.await(20, TimeUnit.SECONDS)
+            }
+            return text
         }
     }
 }

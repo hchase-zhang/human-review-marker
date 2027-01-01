@@ -72,6 +72,7 @@ class DraftSession {
     private val pendingCommits = ConcurrentHashMap<String, PendingMarkCommit>()
     private val revisions = ConcurrentHashMap<String, AtomicLong>()
     private val epochs = ConcurrentHashMap<String, Long>()
+    private val saveRequests = ConcurrentHashMap<String, Long>()
     private val lifecycleSequence = AtomicLong(0L)
 
     fun draftFor(key: String): MarkDraft? = drafts[key]
@@ -90,6 +91,15 @@ class DraftSession {
     fun bumpEpoch(key: String): Long {
         val next = lifecycleSequence.incrementAndGet()
         epochs.merge(key, next, ::maxOf)
+        return next
+    }
+
+    /** Monotonic counter of completed save requests observed for a file. */
+    fun saveRequestFor(key: String): Long = saveRequests[key] ?: 0L
+
+    fun bumpSaveRequest(key: String): Long {
+        val next = lifecycleSequence.incrementAndGet()
+        saveRequests.merge(key, next, ::maxOf)
         return next
     }
 
@@ -224,6 +234,7 @@ class DraftSession {
         migrateKeyedEntries(states, oldBase, newBase)
         migrateKeyedEntries(revisions, oldBase, newBase)
         migrateKeyedEntries(epochs, oldBase, newBase)
+        migrateKeyedEntries(saveRequests, oldBase, newBase)
         val migrations = mutableListOf<PendingCommitMigration>()
         for (entry in pendingCommits.values.toList()) {
             val mappedKey = mapAbsoluteKeyUnderRename(entry.key, oldBase, newBase) ?: continue
@@ -320,6 +331,7 @@ class DraftSession {
             pendingCommits.clear()
             revisions.clear()
             epochs.clear()
+            saveRequests.clear()
             lifecycleSequence.incrementAndGet()
         }
     }
