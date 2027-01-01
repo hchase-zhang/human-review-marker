@@ -483,6 +483,83 @@ class DraftSessionTest {
         assertSame(migratedPending, migrations.single().newEntry)
     }
 
+    @Test
+    fun `case-only file and directory renames migrate all session state by POSIX strings`() {
+        val session = DraftSession()
+        val root = Paths.get("case-root").toAbsolutePath().normalize()
+        val oldFileKey = root.resolve("src/dir/a.ts").toString()
+        val newFileKey = root.resolve("SRC/Dir/a.ts").toString()
+        val siblingKey = root.resolve("src/dir-sibling/Ab.ts").toString()
+        val lines = listOf("alpha", "beta")
+        val draft = session.applyInitialDraft(oldFileKey, emptyList(), lines, null) {
+            listOf(createMark("m1", 1, 1, lines))
+        }
+        session.applyMarkCommand(oldFileKey, lines, 0, 0, MarkState.QUESTION, fixedContext("local-1"))
+        session.setState(oldFileKey, DocumentState.DIRTY)
+        session.applyInitialDraft(siblingKey, emptyList(), lines, null) { emptyList() }
+        val revisionBefore = session.revisionFor(oldFileKey)
+        val epochBefore = session.epochFor(oldFileKey)
+        val pending = session.enqueuePendingCommit(oldFileKey, root, "src/dir/a.ts", draft, lines)
+
+        val mappedDirect = mapAbsoluteKeyUnderRename(
+            key = oldFileKey,
+            oldBase = root.resolve("src/dir/a.ts"),
+            newBase = root.resolve("src/dir/A.ts"),
+        )
+        assertEquals(root.resolve("src/dir/A.ts").toString(), mappedDirect)
+
+        val migrations = session.migrateRenamedPaths(
+            DraftPathRename(
+                oldRootDirectory = root,
+                oldRelativePath = "src/dir",
+                newRootDirectory = root,
+                newRelativePath = "SRC/Dir",
+            ),
+        )
+
+        assertNull(session.draftFor(oldFileKey))
+        assertNull(session.stateFor(oldFileKey))
+        assertNull(session.pendingCommitFor(oldFileKey))
+        assertNull(session.draftFor(root.resolve("SRC/dir/a.ts").toString()))
+        val migratedDraft = session.draftFor(newFileKey)
+        assertNotNull(migratedDraft)
+        assertEquals(setOf("m1"), migratedDraft!!.baseIds)
+        assertEquals(setOf("local-1"), migratedDraft.localIds)
+        assertEquals(DocumentState.DIRTY, session.stateFor(newFileKey))
+        assertEquals(revisionBefore, session.revisionFor(newFileKey))
+        assertEquals(epochBefore, session.epochFor(newFileKey))
+        val migratedPending = session.pendingCommitFor(newFileKey)
+        assertNotNull(migratedPending)
+        assertEquals("SRC/Dir/a.ts", migratedPending!!.relativePath)
+        assertSame(migrations.single().newEntry, migratedPending)
+        assertEquals("src/dir/a.ts", pending.relativePath)
+        assertNotNull(session.draftFor(siblingKey))
+        assertEquals(0L, session.epochFor(oldFileKey))
+    }
+
+    @Test
+    fun `identical case-sensitive path strings do not migrate`() {
+        val session = DraftSession()
+        val root = Paths.get("same-root").toAbsolutePath().normalize()
+        val key = root.resolve("src/a.ts").toString()
+        val lines = listOf("alpha")
+        session.applyInitialDraft(key, emptyList(), lines, null) { emptyList() }
+        val revisionBefore = session.revisionFor(key)
+
+        val migrations = session.migrateRenamedPaths(
+            DraftPathRename(
+                oldRootDirectory = root,
+                oldRelativePath = "src/a.ts",
+                newRootDirectory = root,
+                newRelativePath = "src/a.ts",
+            ),
+        )
+
+        assertTrue(migrations.isEmpty())
+        assertEquals(revisionBefore, session.revisionFor(key))
+        assertNotNull(session.draftFor(key))
+    }
+
     private fun workspaceKey(): String = "workspace/src/demo.ts"
 
     private fun createMark(

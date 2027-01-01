@@ -901,6 +901,47 @@ class ReviewMarkerControllerPlatformTest : BasePlatformTestCase() {
         }
     }
 
+    fun testCaseOnlyFileRenameMigratesDraftStateAndWritesOnlyNewKey() {
+        withIsolatedController("case-only-rename") { context ->
+            val oldRelative = "src/case-file.ts"
+            val newRelative = "src/CASE-FILE.ts"
+            val initialText = "alpha\nbeta\n"
+            writeIsolatedSource(context.isolatedRoot, oldRelative, initialText)
+            val file = refreshLocalPath(context.isolatedRoot.resolve(oldRelative))
+            val fileEditors = FileEditorManager.getInstance(context.isolatedProject).openFile(file, true)
+            val editor = fileEditors.filterIsInstance<TextEditor>().first().editor
+            val document = editor.document
+            val oldKey = context.isolatedRoot.resolve(oldRelative).toAbsolutePath().normalize().toString()
+            val newKey = context.isolatedRoot.resolve(newRelative).toAbsolutePath().normalize().toString()
+            waitFor { context.controller.documentStateForTest(file) == DocumentState.CLEAN }
+
+            runDocumentEdit { document.insertString(0, "intro\n") }
+            waitFor { context.controller.draftForKeyForTest(oldKey) != null }
+            selectLines(editor, 1, 1)
+            context.controller.markSelection(editor, MarkState.QUESTION)
+            waitFor { context.controller.draftMarksForTest(file)?.singleOrNull()?.startLine == 1 }
+
+            runWriteAction { file.rename(context.isolatedProject, "CASE-FILE.ts") }
+            val renamedFile = refreshLocalPath(context.isolatedRoot.resolve(newRelative))
+
+            waitFor {
+                context.controller.draftForKeyForTest(newKey)?.localIds?.isNotEmpty() == true &&
+                    context.controller.stateForKeyForTest(newKey) == DocumentState.DIRTY &&
+                    context.controller.draftForKeyForTest(oldKey) == null
+            }
+            assertEquals(1, context.controller.draftForKeyForTest(newKey)?.marks?.size)
+
+            runWriteAction { FileDocumentManager.getInstance().saveDocument(document) }
+            waitFor {
+                context.controller.draftForKeyForTest(newKey) == null &&
+                    readMarksFileAt(context.isolatedRoot).files[newRelative]?.marks?.singleOrNull()?.startLine == 1
+            }
+            assertNull(readMarksFileAt(context.isolatedRoot).files[oldRelative])
+            assertNull(context.controller.stateForKeyForTest(oldKey))
+            assertTrue(renamedFile.isValid)
+        }
+    }
+
     private class OpenedIsolatedDocument(
         val file: VirtualFile,
         val editor: Editor,

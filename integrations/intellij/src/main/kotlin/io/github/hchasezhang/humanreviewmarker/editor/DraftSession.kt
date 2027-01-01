@@ -217,7 +217,7 @@ class DraftSession {
     fun migrateRenamedPaths(rename: DraftPathRename): List<PendingCommitMigration> {
         val oldBase = rename.oldRootDirectory.resolve(rename.oldRelativePath).toAbsolutePath().normalize()
         val newBase = rename.newRootDirectory.resolve(rename.newRelativePath).toAbsolutePath().normalize()
-        if (oldBase == newBase) {
+        if (toPosixPathString(oldBase) == toPosixPathString(newBase)) {
             return emptyList()
         }
         migrateKeyedEntries(drafts, oldBase, newBase)
@@ -355,18 +355,30 @@ class DraftSession {
 
 }
 
-/** Maps an absolute document key equal to or nested under [oldBase] to [newBase]. */
+/**
+ * Maps an absolute document key equal to or nested under [oldBase] to [newBase]
+ * using case-sensitive POSIX string prefixes and directory boundaries, even on
+ * hosts whose `Path.equals` is case-insensitive. Only an identical mapped key
+ * string is considered unchanged.
+ */
 internal fun mapAbsoluteKeyUnderRename(key: String, oldBase: Path, newBase: Path): String? {
-    val keyPath = try {
-        Path.of(key).toAbsolutePath().normalize()
+    val keyPosix = try {
+        toPosixPathString(Path.of(key).toAbsolutePath().normalize())
     } catch (_: Exception) {
         return null
     }
-    if (keyPath == oldBase) {
-        return newBase.toString()
+    val oldBasePosix = toPosixPathString(oldBase.toAbsolutePath().normalize())
+    val normalizedNewBase = newBase.toAbsolutePath().normalize()
+    val newBasePosix = toPosixPathString(normalizedNewBase)
+    val mappedPosix = mapRelativePathUnderRename(keyPosix, oldBasePosix, newBasePosix) ?: return null
+    val suffix = mappedPosix.removePrefix(newBasePosix).removePrefix("/")
+    return if (suffix.isEmpty()) {
+        normalizedNewBase.toString()
+    } else {
+        normalizedNewBase.resolve(suffix).normalize().toString()
     }
-    if (!keyPath.startsWith(oldBase)) {
-        return null
-    }
-    return newBase.resolve(oldBase.relativize(keyPath)).normalize().toString()
+}
+
+private fun toPosixPathString(path: Path): String {
+    return path.toString().replace('\\', '/')
 }
