@@ -15,7 +15,7 @@ AI 写代码越来越快，推送前的认真审阅也因此更加重要。Human
 | IDE 系列 | IDE | 支持状态 |
 |---|---|---|
 | VS Code | VS Code、CodeBuddy、Cursor、Trae、VSCodium、Windsurf 等 | 已支持 |
-| IntelliJ 平台 | IntelliJ IDEA、PyCharm、GoLand、WebStorm 等 | 已计划支持 |
+| IntelliJ 平台 | IntelliJ IDEA、PyCharm、GoLand、WebStorm 等 | 已支持 |
 | OpenIDEA | OpenIDEA | 已计划支持 |
 | Winc | Winc | 已计划支持 |
 

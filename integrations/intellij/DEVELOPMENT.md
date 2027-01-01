@@ -1,0 +1,120 @@
+# Development & Technical Reference
+
+## Install from source (ZIP)
+
+Build the plugin package from source (see [Development](#development)), then install the generated ZIP into your IDE (replace `<version>` below with the release version):
+
+- **IntelliJ IDEA, PyCharm, GoLand, WebStorm, and other IntelliJ Platform IDEs:** open **Settings** → **Plugins**, click the gear icon, choose **Install Plugin from Disk...**, and select `build/distributions/human-review-marker-<version>.zip`.
+
+The same package works in every IDE built on the IntelliJ Platform because the plugin depends only on `com.intellij.modules.platform` and requires IntelliJ Platform 2024.2 or newer (`since-build="242"`).
+
+## Development
+
+Requires OpenJDK 21 (the build compiles against IntelliJ IDEA Community 2024.2 on Java 21). Run all commands in `integrations/intellij/`:
+
+```powershell
+cd integrations/intellij
+./gradlew.bat test         # core, storage, vector, and platform tests (Windows)
+./gradlew.bat runIde       # launch a sandbox IntelliJ IDEA 2024.2 with the plugin
+./gradlew.bat buildPlugin  # package the plugin ZIP
+```
+
+On macOS/Linux use `./gradlew` instead of `./gradlew.bat`.
+
+- `./gradlew.bat test` runs JUnit 5 tests: the cross-language vectors from `spec/vectors/`, core edge cases, storage/persistence tests, and in-process IntelliJ Platform tests. Run a single class with `./gradlew.bat test --tests "io.github.hchasezhang.humanreviewmarker.editor.DraftSessionTest"`.
+- `./gradlew.bat runIde` starts a sandbox IDE (the IntelliJ Platform Gradle Plugin resolves the 2024.2 IDE) with the plugin installed for interactive checks.
+- `./gradlew.bat buildPlugin` writes `build/distributions/human-review-marker-<version>.zip`. The archive contains only the compiled plugin JAR and its runtime libraries; repository documentation such as `README.md` and this `DEVELOPMENT.md` is not packaged.
+- `./gradlew.bat publishPlugin` uploads a release to JetBrains Marketplace; set the Marketplace token in the `PUBLISH_TOKEN` environment variable first. To keep an update hidden, set `intellijPlatform { publishing { hidden = true } }` in `build.gradle.kts` or manage visibility in the Marketplace console.
+- Gradle Wrapper pins Gradle 9.9.4 as required by IntelliJ Platform Gradle Plugin 2.20.x.
+
+Project layout:
+
+- `src/main/kotlin/.../core/`: pure mark logic with no IntelliJ API dependency (marks, edit shifting, dirty drafts, save merge, schema, hashing, selection, cleanup). Covered by `spec/vectors/` and unit tests.
+- `src/main/kotlin/.../storage/`: serialized read-modify-write persistence and per-content-root store with atomic file replacement.
+- `src/main/kotlin/.../editor/`: IntelliJ integration: project-level controller, decorations, actions, draft session, text-change coordinate conversion, and editor/VFS event wiring.
+- `src/main/kotlin/.../Paths.kt`: path normalization and content-root-relative POSIX path mapping.
+- `src/main/resources/META-INF/plugin.xml`: plugin descriptor, actions, shortcuts, project service, and startup activity.
+
+Runtime note: the plugin is compiled with Kotlin 2.5, while IntelliJ Platform 2024.2 bundles Kotlin stdlib 1.9. `gradle.properties` sets `kotlin.stdlib.default.dependency=true` and `org.jetbrains.intellij.platform.useDefaultSandboxExclusions=false` so `kotlin-stdlib-2.5.0.jar` is bundled and used on every supported IDE version. Keep both settings when changing Kotlin versions.
+
+## How changes are handled
+
+Human Review Marker has no stale or "needs review" state. Every mark stores a SHA-256 hash of its marked lines and is shown only while the current buffer lines still match it.
+
+- While a file has unsaved changes (**dirty state**), edits and mark/clear commands only update this IDE's **in-memory mark draft** and leave `marks.json` untouched. Saving merges the draft into `marks.json`.
+- Inserting or deleting lines around a mark shifts it; any edit touching a marked line removes that mark.
+- Returning to the saved content (undo/redo, revert, external reload) or closing the editor without saving discards the draft.
+- Clean or unopened files follow external `marks.json` changes. When a source file is edited, deleted, or renamed outside the IDE, stale or orphaned marks are cleaned up.
+- Renaming a file inside the IDE migrates its marks together with any unsaved draft; deleting it removes them. An external rename removes the old path entries instead of moving them.
+- Clicking a mark's gutter icon clears that mark block.
+
+Further reading:
+
+- [User guide](../../docs/guides/user-guide.md)
+- Design contracts: [color-marking.md](../../docs/design/color-marking.md),
+  [multi-ide-marks-sync.md](../../docs/design/multi-ide-marks-sync.md), and
+  [terminology.md](../../docs/design/terminology.md)
+
+## Storage
+
+Marks are stored locally, per project content root, in:
+
+```text
+<contentRoot>/.human-review-marker/marks.json
+```
+
+The path is IDE-neutral, so plugins for other IDEs can read the same file without depending on IDE-specific directories.
+
+- Multi-content-root projects keep one file per content root. Files outside any content root are skipped.
+- File keys are content-root-relative POSIX paths (`/` separated).
+- All writes go through serialized read-modify-write transactions with atomic file replacement (a temporary file in the same directory, then rename over the target). If a save merge cannot be written immediately, the plugin retries in the background with backoff until it succeeds or the source file is deleted.
+- The plugin does no Git integration and never syncs or uploads the file. This repository's `.gitignore` ignores `.human-review-marker/`; add `.human-review-marker/marks.json` to your own `.gitignore` if needed.
+- Format version 1 is documented by the JSON Schema at [`spec/marks.schema.json`](../../spec/marks.schema.json). The marks file itself is excluded from marking.
+
+Example:
+
+```json
+{
+  "version": 1,
+  "files": {
+    "src/example.ts": {
+      "marks": [
+        {
+          "id": "d4f1c2a0-6a0e-4d3d-9a1e-1c2b3a4d5e6f",
+          "startLine": 10,
+          "endLine": 15,
+          "state": "reviewed",
+          "textHash": "sha256:…",
+          "markedAt": "2026-12-24T10:00:00.000Z"
+        }
+      ]
+    }
+  }
+}
+```
+
+`startLine` and `endLine` are 0-based and inclusive. `state` is `reviewed` or `question`. A file entry with no marks is removed from the file.
+
+If `marks.json` is corrupt or cannot be written, details are logged to the IDE log, the file is left intact, and the plugin retries later without overwriting it with an empty file.
+
+## Scope and limitations
+
+Included:
+
+- Mark selected line ranges as Reviewed or Question; clear marks in the selection, a mark block via its gutter icon, or the whole file.
+- Whole-line background highlights and gutter icons with light and dark palettes.
+- Local persistence in `.human-review-marker/marks.json`, clean/dirty handling with save commit and background retry, multi-IDE sync, and cleanup after external source changes, deletions, and renames (IDE renames migrate marks; IDE deletes remove them).
+
+Not included yet:
+
+- File-level or folder-level review status, status bar coverage, next-mark navigation, and overview ruler marks.
+- User-configurable mark colors (the palette adapts to light and dark themes with fixed values).
+- Comments or notes on marks, review reports, and states beyond Reviewed/Question.
+- Git integration or sharing marks between people.
+- Remote or virtual documents, and files outside a project content root. Only local files inside a content root can be marked.
+- Undo for marking or clearing commands.
+- Non-English UI strings (English only for now).
+
+## Privacy
+
+The plugin contains no telemetry, analytics, or network code. It only reads and writes `.human-review-marker/marks.json` inside the content roots of the projects you open, plus its own bundled icons.
