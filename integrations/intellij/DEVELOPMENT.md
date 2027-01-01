@@ -23,8 +23,8 @@ On macOS/Linux use `./gradlew` instead of `./gradlew.bat`.
 
 - `./gradlew.bat test` runs JUnit 5 tests: the cross-language vectors from `spec/vectors/`, core edge cases, storage/persistence tests, and in-process IntelliJ Platform tests. Run a single class with `./gradlew.bat test --tests "io.github.hchasezhang.humanreviewmarker.editor.DraftSessionTest"`.
 - `./gradlew.bat runIde` starts a sandbox IDE (the IntelliJ Platform Gradle Plugin resolves the 2024.2 IDE) with the plugin installed for interactive checks.
-- `./gradlew.bat buildPlugin` writes `build/distributions/human-review-marker-<version>.zip`. The archive contains only the compiled plugin JAR and its runtime libraries; repository documentation such as `README.md` and this `DEVELOPMENT.md` is not packaged.
-- `./gradlew.bat publishPlugin` uploads a release to JetBrains Marketplace; set the Marketplace token in the `PUBLISH_TOKEN` environment variable first. To keep an update hidden, set `intellijPlatform { publishing { hidden = true } }` in `build.gradle.kts` or manage visibility in the Marketplace console.
+- `./gradlew.bat buildPlugin` writes `build/distributions/human-review-marker-<version>.zip`. The archive contains only the compiled plugin JAR and its runtime libraries; repository documentation such as `README.md` and this `DEVELOPMENT.md` is not packaged. JetBrains Marketplace and the IDE Plugins dialog take the store overview from `<description>` and **What's New** from `<change-notes>` in `src/main/resources/META-INF/plugin.xml` (while `README.md` is what GitHub and VS Code-family marketplaces render).
+- `./gradlew.bat verifyPluginStructure` validates `plugin.xml` and archive contents; `./gradlew.bat verifyPluginProjectConfiguration` checks the Gradle/plugin project setup. Run both alongside `test` before releasing.
 - Gradle Wrapper pins Gradle 9.9.4 as required by IntelliJ Platform Gradle Plugin 2.20.x.
 
 Project layout:
@@ -33,10 +33,23 @@ Project layout:
 - `src/main/kotlin/.../storage/`: serialized read-modify-write persistence and per-content-root store with atomic file replacement.
 - `src/main/kotlin/.../editor/`: IntelliJ integration: project-level controller, decorations, actions, draft session, text-change coordinate conversion, and editor/VFS event wiring.
 - `src/main/kotlin/.../Paths.kt`: path normalization and content-root-relative POSIX path mapping.
-- `src/main/resources/META-INF/plugin.xml`: plugin descriptor, actions, shortcuts, project service, and startup activity.
+- `src/main/resources/META-INF/plugin.xml`: plugin descriptor, Marketplace/IDE store description and change notes, actions, shortcuts, project service, and startup activity.
 - `assets/icons/` (repository root): shared plugin logo and gutter icons. The Gradle `processResources` task copies `plugin-icon.svg` to `META-INF/pluginIcon.svg` and `check.svg`/`question.svg` to `icons/`. Keep `plugin-icon.svg` and the VS Code `plugin-icon.png` visually consistent when updating the brand mark.
 
 Runtime note: the plugin is compiled with Kotlin 2.5, while IntelliJ Platform 2024.2 bundles Kotlin stdlib 1.9. `gradle.properties` sets `kotlin.stdlib.default.dependency=true` and `org.jetbrains.intellij.platform.useDefaultSandboxExclusions=false` so `kotlin-stdlib-2.5.0.jar` is bundled and used on every supported IDE version. Keep both settings when changing Kotlin versions.
+
+## Publishing to JetBrains Marketplace
+
+The plugin is published on JetBrains Marketplace as plugin ID `37883` (`io.github.hchasezhang.humanreviewmarker`, vendor `hchase-zhang`), shared by all IntelliJ Platform IDEs.
+
+1. Bump `version` in `build.gradle.kts` for every upload: Marketplace rejects a version number that already exists, and `0.1.0` is already taken by the ID-reservation preview build. `patchPluginXml` injects `project.version` into `<version>` and keeps `since-build="242"` from `plugin.xml`.
+2. Run `./gradlew.bat test buildPlugin verifyPluginStructure verifyPluginProjectConfiguration`, and smoke-test the generated `build/distributions/human-review-marker-<version>.zip` in a real IDE before uploading.
+3. Upload either from the plugin's **Upload Update** page on plugins.jetbrains.com or with `./gradlew.bat publishPlugin` after setting `PUBLISH_TOKEN` to a Marketplace permanent token in the environment. To upload an update as a hidden version first, set `intellijPlatform { publishing { hidden = true } }` temporarily (or select **Make Hidden** in the web upload form) and remove it afterwards.
+4. After upload, verify **Versions** and **General Information** on Marketplace:
+   - Compatibility range should start at `2024.2` / `242.0` for this release. The old `0.1.0` upload currently reports `243.0+` even though the repository `plugin.xml` specifies `242`, so check whether a manual compatibility override is set in plugin settings and clear or adjust it if you want `2024.2+`.
+   - Description source should come from `plugin.xml` (`preserveUIEdits` is currently `false`, so uploading replaces UI-edited descriptions with `<description>` from the new package). The store overview and **What's New** come from `<description>` and `<change-notes>` in `plugin.xml`, not from `README.md`.
+   - Links under **Technical Information** (source code, bug tracker, documentation, license) and screenshots under **Media** are managed on Marketplace and should point to the current pages before public release.
+5. **Hidden plugin vs hidden update**: plugin `37883` was originally created with the plugin-level **Hidden** flag (`isHidden: true` on the plugin, separate from a version's hidden flag). Uploading or approving a normal (non-hidden) update does **not** unhide the plugin itself. Once the release version is approved and ready to go public, open the plugin's Marketplace page and click **Publish Plugin** to confirm public release. Per JetBrains documentation, unhiding a hidden plugin cannot be undone.
 
 ## How changes are handled
 

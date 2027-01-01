@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 AI writes code faster than ever, making careful review before pushing more important than ever. Human Review Marker helps you walk through the code yourself and mark the lines you've actually read. When the code changes, the affected marks disappear automatically — keeping review progress clear and honest.
 
-**Seamless across IDEs, with real-time sync.** Install Human Review Marker in multiple supported IDEs and open the same workspace — review marks sync in real time. Start reviewing in VS Code, then continue in Cursor — your review progress follows you seamlessly.
+**Seamless across IDEs, with real-time sync.** Install Human Review Marker in multiple supported IDEs and open the same workspace — review marks sync in real time. Start reviewing in VS Code, then continue on IntelliJ Platform — your review progress follows you seamlessly.
 
 ## Supported IDEs and Roadmap
 

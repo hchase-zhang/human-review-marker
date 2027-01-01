@@ -1,14 +1,32 @@
-<idea-plugin>
+<idea-plugin url="https://github.com/hchase-zhang/human-review-marker">
     <id>io.github.hchasezhang.humanreviewmarker</id>
     <name>Human Review Marker</name>
     <vendor url="https://github.com/hchase-zhang">hchase-zhang</vendor>
     <description><![CDATA[
-        <p>Marks the lines a human has actually reviewed and keeps review progress honest when AI-generated code changes.</p>
+        <p><b>Human Review Marker</b> shows which lines you have actually read and keeps review progress honest when code changes.</p>
+        <p>Built for reviewing AI-generated code: mark the lines you have personally read and see at a glance what still needs a human review.</p>
         <ul>
-            <li>Mark lines as reviewed so you can see what still needs a human read.</li>
-            <li>Keep review progress attached to the right lines when code changes.</li>
+            <li><b>Two review states:</b> Reviewed (green) and Question (amber), with full-line highlights and gutter icons.</li>
+            <li><b>Honest progress:</b> editing a marked block removes its mark immediately; inserting or deleting lines above or below only shifts the mark.</li>
+            <li><b>Safe unsaved edits:</b> mark changes in unsaved files stay in an in-memory draft and merge into <code>marks.json</code> on save. Reverting or closing without saving discards the draft.</li>
+            <li><b>Real-time cross-IDE sync:</b> shares <code>.human-review-marker/marks.json</code> in each project content root with the VS Code extension, so review progress follows you across IDEs.</li>
+            <li><b>Automatic cleanup:</b> removes stale marks when source files change outside the IDE, migrates marks and drafts on IDE rename, and removes them on IDE delete.</li>
+            <li><b>Local and private:</b> no accounts, no cloud, no telemetry, no network requests.</li>
         </ul>
+        <p><b>Usage:</b> open a local file inside a project content root, select one or more lines, and right-click in the editor to choose <i>Mark as Reviewed</i>, <i>Mark as Question</i>, <i>Clear Marks in Selection</i>, or <i>Clear All Marks in File</i> (works without a selection). Default shortcuts on Windows/Linux: <code>Ctrl+Alt+R</code> (Reviewed), <code>Ctrl+Alt+Q</code> (Question), and <code>Ctrl+Alt+U</code> (clear selection); on macOS use <code>Cmd</code> instead of <code>Ctrl</code>. Shortcuts can be customized in <b>Settings</b> → <b>Keymap</b>.</p>
+        <p><b>Compatibility:</b> supports IntelliJ IDEA, PyCharm, GoLand, WebStorm, and other IntelliJ Platform-based IDEs on build 242 (2024.2) or newer. Local files inside project content roots only; UI strings are currently in English.</p>
+        <p><b>Resources:</b> <a href="https://github.com/hchase-zhang/human-review-marker">Source code</a> · <a href="https://github.com/hchase-zhang/human-review-marker/blob/main/docs/guides/user-guide.md">User guide</a> · <a href="https://github.com/hchase-zhang/human-review-marker/issues">Report an issue</a></p>
     ]]></description>
+    <change-notes><![CDATA[
+        <p>First public release with full editor integration.</p>
+        <ul>
+            <li>Mark selected lines as Reviewed (green) or Question (amber), or clear marks in the selection or the whole file, with full-line highlights and gutter icons.</li>
+            <li>Shared format version 1 storage in content-root-relative <code>.human-review-marker/marks.json</code>, synchronized in real time with the VS Code-family extension.</li>
+            <li>In-memory mark drafts for unsaved files with merge-on-save, background retry with backoff on write failures, and draft discard on revert or close without saving.</li>
+            <li>Automatic mark shifting on surrounding line edits and removal on marked-line edits, plus stale-mark cleanup for external source edits, renames, and deletions.</li>
+            <li>Mark and draft migration for file and directory renames inside the IDE, multi-content-root support, and compatibility with IntelliJ Platform 2024.2+ (build 242+).</li>
+        </ul>
+    ]]></change-notes>
     <depends>com.intellij.modules.platform</depends>
     <idea-version since-build="242"/>
     <actions>
