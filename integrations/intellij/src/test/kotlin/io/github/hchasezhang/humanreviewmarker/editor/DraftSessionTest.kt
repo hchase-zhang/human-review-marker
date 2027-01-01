@@ -273,10 +273,59 @@ class DraftSessionTest {
         assertSame(pending, session.pendingCommitFor(key))
 
         session.setState(key, DocumentState.DIRTY)
+        val epochBeforeClear = session.epochFor(key)
         session.clearDocument(key)
         assertNull(session.stateFor(key))
-        assertEquals(0L, session.revisionFor(key))
+        assertTrue(session.revisionFor(key) > 0L)
+        assertTrue(session.epochFor(key) > epochBeforeClear)
         assertSame(pending, session.pendingCommitFor(key))
+
+        session.applyInitialDraft(key, emptyList(), lines, null) { emptyList() }
+        assertTrue(session.revisionFor(key) > 0L)
+    }
+
+    @Test
+    fun `applyInitialDraft uses only the explicit pending base snapshot`() {
+        val lines = listOf("a", "b")
+        val mapDraft = MarkDraft(
+            marks = listOf(createMark("from-map", 0, 0, lines)),
+            baseIds = setOf("from-map"),
+            localIds = emptySet(),
+        )
+        val explicitDraft = MarkDraft(
+            marks = listOf(createMark("explicit", 1, 1, lines)),
+            baseIds = setOf("explicit"),
+            localIds = emptySet(),
+        )
+        val session = DraftSession()
+        session.enqueuePendingCommit(key, rootDirectory, "src/demo.ts", mapDraft, lines)
+        val explicitPending = PendingMarkCommit(
+            key = key,
+            rootDirectory = rootDirectory,
+            relativePath = "src/demo.ts",
+            draft = explicitDraft,
+            savedLines = lines,
+        )
+
+        val fromExplicit = session.applyInitialDraft(
+            key,
+            emptyList(),
+            lines,
+            explicitPending,
+        ) { error("explicit pending draft must be used as base") }
+
+        assertEquals(listOf("explicit"), fromExplicit.marks.map { it.id })
+
+        val freshSession = DraftSession()
+        freshSession.enqueuePendingCommit(key, rootDirectory, "src/demo.ts", mapDraft, lines)
+        val fromBaseline = freshSession.applyInitialDraft(
+            key,
+            emptyList(),
+            lines,
+            null,
+        ) { listOf(createMark("persisted", 0, 0, lines)) }
+
+        assertEquals(listOf("persisted"), fromBaseline.marks.map { it.id })
     }
 
     @Test
@@ -364,7 +413,11 @@ class DraftSessionTest {
             renamedRelative,
             renamedDraft,
             lines,
-        ).apply { retryCount = 2 }
+        )
+        assertTrue(session.beginPendingRetry(oldKey, pendingEntry))
+        assertEquals(1, session.finishPendingRetryFailure(oldKey, pendingEntry))
+        assertTrue(session.beginPendingRetry(oldKey, pendingEntry))
+        assertEquals(2, session.finishPendingRetryFailure(oldKey, pendingEntry))
 
         val migrations = session.migrateRenamedPaths(
             DraftPathRename(

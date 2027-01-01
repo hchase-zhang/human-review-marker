@@ -37,7 +37,7 @@ data class PathRename(
  * stays reachable after its directory disappears, and callers must pass a
  * consistent root path spelling for a given root.
  */
-class WorkspaceMarksStore(
+open class WorkspaceMarksStore(
     private val storageAdapter: MarksStorageAdapter,
     private val logMessage: (String) -> Unit,
     private val retryDelayMilliseconds: Long = MarksPersistence.DEFAULT_RETRY_DELAY_MILLISECONDS,
@@ -50,7 +50,7 @@ class WorkspaceMarksStore(
     @Volatile
     private var disposed = false
 
-    fun ensureRootLoaded(rootDirectory: Path) {
+    open fun ensureRootLoaded(rootDirectory: Path) {
         synchronized(storeLock) {
             if (disposed) {
                 return

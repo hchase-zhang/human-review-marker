@@ -38,22 +38,41 @@ class PendingMarkCommit(
     val relativePath: String,
     val draft: MarkDraft,
     val savedLines: List<String>,
-    var retryCount: Int = 0,
+    retryCount: Int = 0,
 ) {
+    var retryCount: Int = retryCount
+        private set
     var retryInFlight: Boolean = false
+        private set
+
+    internal fun markRetryInFlight() {
+        retryInFlight = true
+    }
+
+    internal fun markRetryFinished() {
+        retryInFlight = false
+    }
+
+    internal fun incrementRetryCount(): Int {
+        retryCount += 1
+        return retryCount
+    }
 }
 
 /**
- * Owns the in-memory mark drafts, per-file document states, and pending save
- * commits for one project. State mutations run on the UI thread; background
- * tasks only read the thread-safe revision counters and immutable snapshots
- * they were handed.
+ * Owns the in-memory mark drafts, per-file document states, session epochs, and
+ * pending save commits for one project. The controller drives draft and state
+ * mutations on the EDT; maps and monotonic counters also allow thread-safe reads
+ * from background transactions. Retry lifecycle flags change only through the
+ * methods on this class.
  */
 class DraftSession {
     private val drafts = ConcurrentHashMap<String, MarkDraft>()
     private val states = ConcurrentHashMap<String, DocumentState>()
     private val pendingCommits = ConcurrentHashMap<String, PendingMarkCommit>()
     private val revisions = ConcurrentHashMap<String, AtomicLong>()
+    private val epochs = ConcurrentHashMap<String, Long>()
+    private val lifecycleSequence = AtomicLong(0L)
 
     fun draftFor(key: String): MarkDraft? = drafts[key]
 
@@ -64,6 +83,15 @@ class DraftSession {
     fun pendingCommitsSnapshot(): List<PendingMarkCommit> = pendingCommits.values.toList()
 
     fun revisionFor(key: String): Long = revisions[key]?.get() ?: 0L
+
+    /** Monotonic generation of the file session, invalidated on teardown and save handoff. */
+    fun epochFor(key: String): Long = epochs[key] ?: 0L
+
+    fun bumpEpoch(key: String): Long {
+        val next = lifecycleSequence.incrementAndGet()
+        epochs.merge(key, next, ::maxOf)
+        return next
+    }
 
     fun setState(key: String, state: DocumentState) {
         states[key] = state
@@ -97,22 +125,23 @@ class DraftSession {
     /**
      * Creates the draft for a document that is already dirty without recorded
      * change events (startup restore or an edit made before the root finished
-     * loading). `changes` is the whole-line diff from the persisted source
-     * lines (or `pendingAtSnapshot.savedLines`) to the buffer lines. An
-     * existing draft is returned unchanged.
+     * loading). `changes` is the whole-line diff from `pendingBase.savedLines`
+     * when [pendingBase] is non-null, otherwise from the persisted source lines,
+     * to `bufferLines`. An existing draft is returned unchanged; [pendingBase]
+     * is the single base chosen by the caller.
      */
     fun applyInitialDraft(
         key: String,
         changes: List<TextChange>,
         bufferLines: List<String>,
-        pendingAtSnapshot: PendingMarkCommit?,
+        pendingBase: PendingMarkCommit?,
         baselineMarks: () -> List<Mark>,
     ): MarkDraft {
         val existing = drafts[key]
         if (existing != null) {
             return existing
         }
-        val baseDraft = (pendingCommits[key] ?: pendingAtSnapshot)?.draft
+        val baseDraft = pendingBase?.draft
         val next = if (baseDraft != null) {
             applyDraftChanges(baseDraft, changes, bufferLines)
         } else {
@@ -163,13 +192,20 @@ class DraftSession {
         return true
     }
 
-    /** Discards the draft and forgets the document state when its last editor closes. */
+    /**
+     * Discards the draft and document state when its last editor closes while
+     * keeping pending disk retries. Revision and epoch counters advance and are
+     * never reset so stale async callbacks cannot collide with a new session.
+     */
     fun clearDocument(key: String) {
-        if (drafts.remove(key) != null) {
-            bumpRevision(key)
-        }
+        drafts.remove(key)
         states.remove(key)
-        revisions.remove(key)
+        bumpRevision(key)
+        bumpEpoch(key)
+    }
+
+    fun trackedKeys(): Set<String> {
+        return drafts.keys + states.keys + pendingCommits.keys
     }
 
     /**
@@ -187,6 +223,7 @@ class DraftSession {
         migrateKeyedEntries(drafts, oldBase, newBase)
         migrateKeyedEntries(states, oldBase, newBase)
         migrateKeyedEntries(revisions, oldBase, newBase)
+        migrateKeyedEntries(epochs, oldBase, newBase)
         val migrations = mutableListOf<PendingCommitMigration>()
         for (entry in pendingCommits.values.toList()) {
             val mappedKey = mapAbsoluteKeyUnderRename(entry.key, oldBase, newBase) ?: continue
@@ -239,18 +276,52 @@ class DraftSession {
     }
 
     fun removePendingCommitIfSame(key: String, expected: PendingMarkCommit): Boolean {
-        if (pendingCommits[key] !== expected) {
-            return false
+        expected.markRetryFinished()
+        return pendingCommits.remove(key, expected)
+    }
+
+    fun beginPendingRetry(key: String, expected: PendingMarkCommit): Boolean {
+        synchronized(pendingCommits) {
+            if (pendingCommits[key] !== expected || expected.retryInFlight) {
+                return false
+            }
+            expected.markRetryInFlight()
+            return true
         }
-        pendingCommits.remove(key)
-        return true
+    }
+
+    fun finishPendingRetryFailure(key: String, expected: PendingMarkCommit): Int? {
+        synchronized(pendingCommits) {
+            expected.markRetryFinished()
+            if (pendingCommits[key] !== expected) {
+                return null
+            }
+            return expected.incrementRetryCount()
+        }
+    }
+
+    fun finishPendingRetrySuccess(key: String, expected: PendingMarkCommit): Boolean {
+        synchronized(pendingCommits) {
+            expected.markRetryFinished()
+            return pendingCommits.remove(key, expected)
+        }
+    }
+
+    fun releasePendingRetry(entry: PendingMarkCommit) {
+        synchronized(pendingCommits) {
+            entry.markRetryFinished()
+        }
     }
 
     fun clear() {
-        drafts.clear()
-        states.clear()
-        pendingCommits.clear()
-        revisions.clear()
+        synchronized(pendingCommits) {
+            drafts.clear()
+            states.clear()
+            pendingCommits.clear()
+            revisions.clear()
+            epochs.clear()
+            lifecycleSequence.incrementAndGet()
+        }
     }
 
     private fun replaceDraft(key: String, previous: MarkDraft, next: MarkDraft): MarkDraft {
@@ -262,7 +333,9 @@ class DraftSession {
     }
 
     private fun bumpRevision(key: String) {
-        revisions.getOrPut(key) { AtomicLong(0) }.incrementAndGet()
+        val next = lifecycleSequence.incrementAndGet()
+        val counter = revisions.getOrPut(key) { AtomicLong(0) }
+        counter.accumulateAndGet(next, ::maxOf)
     }
 
     private fun <T> migrateKeyedEntries(
